@@ -274,7 +274,7 @@ def status(conn=None) -> dict:
     try:
         meta = universe_meta(conn)
         n_pool = conn.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1 AND symbol LIKE 'hk.%'").fetchone()[0]
-        n_bars = conn.execute("SELECT COUNT(DISTINCT symbol) FROM daily_bar WHERE symbol LIKE 'hk.%'").fetchone()[0]
+        n_bars = conn.execute("SELECT COUNT(*) FROM securities s WHERE s.symbol LIKE 'hk.%' AND EXISTS (SELECT 1 FROM daily_bar b WHERE b.symbol=s.symbol)").fetchone()[0]      # 逐只查主键索引（约几毫秒）；DISTINCT 要扫全表
         last = conn.execute("SELECT MAX(date) FROM daily_bar WHERE symbol LIKE 'hk.%'").fetchone()[0]
         try:
             state = json.loads(db.get_meta(conn, META_STATE) or "{}")

@@ -68,11 +68,48 @@ def build_context(conn, day: str, market: str = "CN", lookback: int = LOOKBACK):
             "feat": feat, "industry": industry, "days": days}
 
 
-# ---- 全市场上下文（面板 + 特征，约 1~2 GB）的进程内缓存 ----
-# 整个进程里任何时候只放一份：页面接口（main._scan_ctx）和盘后选股（_run_scan）共用这一个槽。
-# 钥匙 = (市场, 数据日, 参数指纹)：参数（股票池阈值、特征、形态……）改了，缓存自动失效，不会拿旧参数的结果。
-_shared: dict = {}
+# ---- 全市场上下文（面板 + 特征：A 股约 0.8 GB、美股约 0.55 GB）的进程内缓存 ----
+# 页面接口（main._scan_ctx）和盘后选股（_run_scan）共用。钥匙 = (市场, 数据日, 参数指纹)：参数（股票池阈值、特征、形态……）改了，缓存自动失效。
+# 槽位数：内存够（物理内存 >= 6 GB）放 A 股、美股各一份，来回切换市场不用每次重建（每次约 12 秒）；内存小（例如 2 GB 的云服务器）只放一份，
+# 构建新的之前先放掉旧的，绝不让新旧两份同时在内存里。可以用 config.yaml 的 server.ctx_slots 指定（0 = 自动）。
+_shared: dict = {}                 # 市场 -> {"key": 钥匙, "ctx": 上下文}；插入顺序 = 最近使用顺序
 _shared_lock = threading.Lock()
+
+
+def total_ram_mb() -> float | None:
+    """本机物理内存（MB），取不到返回 None。优先 psutil；没装就用系统接口。"""
+    try:
+        import psutil
+        return psutil.virtual_memory().total / 1048576
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import os
+        if os.name == "nt":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = MS()
+            ms.dwLength = ctypes.sizeof(MS)
+            return ms.ullTotalPhys / 1048576 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) else None
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def ctx_slots() -> int:
+    n = int((settings.cfg().get("server") or {}).get("ctx_slots", 0) or 0)
+    if n > 0:
+        return n
+    ram = total_ram_mb()
+    return 2 if ram and ram >= 6000 else 1
 
 
 def _ctx_key(market: str, day: str) -> tuple:
@@ -80,13 +117,16 @@ def _ctx_key(market: str, day: str) -> tuple:
 
 
 def _build_and_store(conn, day: str, market: str, store: bool):
-    """调用方须持有 _shared_lock。先放掉缓存里的旧那份、再构建：绝不让新旧两份全市场数据同时在内存里。"""
-    _shared.clear()
+    """调用方须持有 _shared_lock。先放掉要被顶掉的旧那份、再构建：绝不让新旧两份同一市场的全市场数据同时在内存里（只放一份的机器上，所有旧的都先放掉）。"""
+    if ctx_slots() <= 1:
+        _shared.clear()
+    else:
+        _shared.pop(market, None)
     memtrim.trim()
     ctx = build_context(conn, day, market)
     memtrim.trim()                                       # 构建中用过的临时内存还给系统
     if store:
-        _shared["key"], _shared["ctx"] = _ctx_key(market, day), ctx
+        _shared[market] = {"key": _ctx_key(market, day), "ctx": ctx}
     return ctx
 
 
@@ -97,9 +137,12 @@ def shared_context(market: str):
         if not day:
             return None, None
         with _shared_lock:
-            if _shared.get("key") != _ctx_key(market, day):
+            hit = _shared.get(market)
+            if not hit or hit["key"] != _ctx_key(market, day):
                 _build_and_store(c, day, market, store=True)
-            return _shared["ctx"], day
+            else:
+                _shared[market] = _shared.pop(market)    # 刚用过：排到最近使用的位置
+            return _shared[market]["ctx"], day
 
 
 def _held_symbols(market: str) -> set[str]:

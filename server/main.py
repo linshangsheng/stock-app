@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import sqlite3
 import threading
 import uuid
 from datetime import date, datetime, timedelta
@@ -137,7 +138,8 @@ async def _auth_error(request: Request, exc: accounts.AuthError):
 
 @app.middleware("http")
 async def auth(request: Request, call_next):
-    settings.set_market((request.query_params.get("market") or "CN").upper() if (request.query_params.get("market") or "CN").upper() in ("CN", "US") else "CN")
+    mk = (request.query_params.get("market") or "CN").upper()
+    settings.set_market(mk if mk in ("CN", "US", "HK") else "CN")
     p = request.url.path
     utok, touched, session_token = None, False, request.cookies.get(accounts.COOKIE)
     if p.startswith("/api/") and accounts.auth_required() and p not in accounts.PUBLIC_API:
@@ -725,6 +727,7 @@ def scan_history(market: str = "CN", limit: int = 60):
 def scoreboard_get(market: str = "CN"):
     """实盘成绩单：软件存档的信号（观察清单 / 恐慌日名单 / 恐慌日买 ETF / 宽基 ETF 规则）之后的真实结果，对比不用信号时。"""
     from . import scoreboard
+    market = _need_cn(market)                                  # 以前没校验：market=HK 会 500
     return _wrap(market, **scoreboard.build(market))
 
 
@@ -736,6 +739,20 @@ def scan_outcomes(market: str = "CN"):
 
 # ---- 股票池 / 数据任务 --------------------------------------------------------
 
+_bars_count: dict = {}
+
+
+def _count_bars(c, market: str) -> int:
+    """daily_bar 总行数（设置页展示用）：COUNT(*) 要扫整张表（A 股库 2000 万行约 6 秒），缓存 10 分钟。"""
+    import time
+    hit = _bars_count.get(market)
+    if hit and time.monotonic() - hit[0] < 600:
+        return hit[1]
+    n = c.execute("SELECT COUNT(*) FROM daily_bar").fetchone()[0]
+    _bars_count[market] = (time.monotonic(), n)
+    return n
+
+
 @app.get("/api/universe")
 def universe_get(market: str = "CN", level: str = "", limit: int = 300):
     market = _need_cn(market)
@@ -744,11 +761,16 @@ def universe_get(market: str = "CN", level: str = "", limit: int = 300):
         n_sec = c.execute("SELECT COUNT(*) FROM securities").fetchone()[0]
         n_l1 = c.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1").fetchone()[0]
         n_del = c.execute("SELECT COUNT(*) FROM securities WHERE status='delisted'").fetchone()[0]
-        n_bars = c.execute("SELECT COUNT(*) FROM daily_bar").fetchone()[0]
+        n_bars = _count_bars(c, market)
         out = {"securities": n_sec, "l1": n_l1, "delisted_kept": n_del, "bars": n_bars, "l1_stats": l1, "l2": None,
                "l2_exclusions": None, "thresholds": markets.universe_cfg(market)}
         asof = db.get_meta(c, "data_asof")
-        if n_bars and asof:
+        last_run = c.execute("SELECT scan_date, summary FROM scan_runs WHERE market=? AND official=1 ORDER BY scan_date DESC, finished_at DESC, rowid DESC LIMIT 1", (market,)).fetchone() if asof else None
+        if last_run and last_run["scan_date"] == asof and level.upper() not in ("L1", "L2"):
+            sm = json.loads(last_run["summary"] or "{}")                # 今天的交易池数量 / 各条件剔除数，最近一次正式扫描已经算好存下了：不要为了显示这两个数去构建全市场面板（约 20 秒、2 GB）
+            if sm.get("universe_l2") is not None:
+                out["l2"], out["l2_exclusions"] = sm["universe_l2"], sm.get("l2_exclusions")
+        if n_bars and asof and out["l2"] is None:
             ctx, _ = _scan_ctx(market)
             l2 = ctx["l2"]
             last = ctx["panel"].dates[-1]
@@ -764,6 +786,9 @@ def universe_get(market: str = "CN", level: str = "", limit: int = 300):
     return _wrap(market, **out)
 
 
+_gate_cache: dict = {}
+
+
 @app.get("/api/jobs")
 def jobs_get(market: str = "CN"):
     market = _need_cn(market)
@@ -774,8 +799,14 @@ def jobs_get(market: str = "CN"):
         gate = None
         asof = db.get_meta(c, "data_asof")
         if asof:
-            g = quality.check_gate(c, market, asof)
-            gate = {k: g[k] for k in ("status", "day", "checks", "reasons")}
+            import time
+            hit = _gate_cache.get((market, asof))
+            if hit and time.monotonic() - hit[0] < 30:
+                gate = hit[1]
+            else:
+                g = quality.check_gate(c, market, asof)
+                gate = {k: g[k] for k in ("status", "day", "checks", "reasons")}
+                _gate_cache[(market, asof)] = (time.monotonic(), gate)
         info = {"data_asof": asof, "calendar_source": db.get_meta(c, "calendar_source"),
                 "last_closed_trading_day": mc.last_closed_trading_day(c, market) if mc.trading_days(c) else None,
                 "industry_map_asof": db.get_meta(c, "industry_map_asof"),
@@ -1210,9 +1241,43 @@ INDEX_NAMES = {"sh.000016": "上证50", "sh.000300": "沪深300", "sh.000001": "
 def market_overview(market: str = "CN", movers: int = 12):
     """全市场行情总览（盘后）：指数、市场宽度与环境状态、行业 / 板块涨跌（库内个股合成，3.14）、涨跌幅 / 放量 / 强势排行（交易池 L2 内）。"""
     market = _need_cn(market)
+    asof = _asof(market)
+    key = [market, asof, movers, settings.config_hash(scanner.config_snapshot())] if asof else None
+    hit = _overview_cache.get((market, movers))
+    if key and hit and hit[0] == key:                                  # 同一个数据日、同一套参数：直接用上次算好的（算一次要构建全市场面板，约 10~20 秒；A 股 / 美股来回切换时共用缓存槽会被顶掉）
+        return _wrap(market, **hit[1])
+    if key:
+        disk = _overview_disk(market, movers)
+        if disk and disk.get("key") == key:
+            _overview_cache[(market, movers)] = (key, disk["out"])
+            return _wrap(market, **disk["out"])
     ctx, day = _scan_ctx(market)
     if not ctx:
         raise HTTPException(409, "尚无行情数据")
+    out = _overview_build(ctx, market, movers)
+    if key and out.get("date") == asof:
+        _overview_cache[(market, movers)] = (key, out)
+        _overview_disk(market, movers, {"key": key, "out": out})
+    return _wrap(market, **out)
+
+
+_overview_cache: dict = {}
+
+
+def _overview_disk(market: str, movers: int, save: dict | None = None):
+    """行情总览结果的磁盘缓存（data/cache/market_overview_<市场>_<条数>.json）：重启后第一次打开行情页也不用重新构建全市场面板。读 / 写失败都当没有。"""
+    f = settings.data_dir() / "cache" / f"market_overview_{market}_{movers}.json"
+    try:
+        if save is not None:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(save, ensure_ascii=False, default=lambda o: o.item() if hasattr(o, "item") else str(o)), encoding="utf-8")
+            return None
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _overview_build(ctx, market: str, movers: int) -> dict:
     F, l2, panel = ctx["feat"].f, ctx["l2"], ctx["panel"]
     last = panel.dates[-1]
     out: dict = {"date": last}
@@ -1254,7 +1319,7 @@ def market_overview(market: str = "CN", movers: int = 12):
 
     row = lambda k: F[k].loc[last]  # noqa: E731
     out["movers"] = {"gainers": top(row("ret_1")), "losers": top(row("ret_1"), True), "volume": top(row("vol_ratio")), "strong": top(row("rps_20"))}
-    return _wrap(market, **out)
+    return out
 
 
 @app.get("/api/storage")
@@ -1756,9 +1821,21 @@ def _startup():
         threading.Thread(target=_prewarm, name="prewarm", daemon=True).start()
 
 
-def _prewarm():
+def _analyze_all():
+    """后台给三个市场的行情库做一次查询统计（见 db.analyze_if_stale）：两周一次，几秒到十几秒。"""
+    for m in ("CN", "US", "HK"):
+        try:
+            if db.analyze_if_stale(m):
+                log.info("analyzed %s db", m)
+        except Exception:  # noqa: BLE001 - 失败只是少了一点优化
+            log.exception("analyze %s failed", m)
+
+
+def _prewarm(_tries: int = 0):
     """启动后在后台预热：市场温度 / 指数择时与全市场面板（首次约 40 秒）。这样打开页面时不必等待，也不会被并发请求重复构建。"""
     from . import market_view
+    if _tries == 0:
+        _analyze_all()
     warmed = False
     for m in ("CN", "US"):
         try:
@@ -1767,7 +1844,7 @@ def _prewarm():
                     continue
                 market_view.ensure_breadth(c, m)
             market_view.build(m)
-            if not warmed:                     # 面板缓存只有一份（约 2 GB）：只预热首页默认市场
+            if not warmed or scanner.ctx_slots() >= 2:       # 内存够放两份（A 股、美股各一份）就都预热；只放一份的机器只预热首页默认市场
                 with settings.market_ctx(m):
                     _scan_ctx(m)
                 warmed = True
@@ -1779,6 +1856,12 @@ def _prewarm():
                 fpm.refresh_summary(m, background=True)
                 from . import key_ma                       # 关键均线：顺便把美股指数拉到缓存（两次请求）
                 key_ma.build(market="US")
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e) and _tries < 3:                 # 同时有长事务在写库（例如启动补跑正在写日线）：等 1 分钟再试
+                log.info("prewarm %s: database locked, retry in 60s", m)
+                threading.Timer(60, lambda: _prewarm(_tries + 1)).start()
+                return
+            log.exception("prewarm %s failed", m)
         except Exception:  # noqa: BLE001 - 预热失败不影响服务，按需时再算
             log.exception("prewarm %s failed", m)
     try:                                                   # 港股观察清单：参数变了（升级后）也按新参数重扫当天的那份

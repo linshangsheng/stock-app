@@ -253,7 +253,7 @@ export const screener = {
             h('ul', { style: 'margin:6px 0 0 18px;padding:0' }, (run.gate.reasons || []).map(r => h('li', {}, r)))),
           h('div', { class: 'row mt' },
             h('button', { class: 'btn', onclick: () => load(true) }, '仅供参考：查看即时计算结果'),
-            h('button', { class: 'btn admin-only', onclick: () => runJob('daily') }, '重新运行盘后任务（补拉数据）')),
+            HK ? null : h('button', { class: 'btn admin-only', onclick: () => runJob('daily') }, '重新运行盘后任务（补拉数据）')),      // 港股没有盘后任务链（这个接口会被当成 A 股的），要补数据到「设置 → 数据更新」
           h('p', { class: 'hint mt' }, '宁可不出结果：上游数据缺失会让市场宽度与 RPS 排名悄悄失真（需求书 3.25.1）。「仅供参考」的结果不写入正式存档。')));
         return;
       }
@@ -569,7 +569,7 @@ function emptyNoRun(d, ctx, reload, jobs) {
 
 /** 港股还没有任何清单：行情库没初始化 → 告诉用户去哪初始化；初始化了 → 立即扫描。 */
 function emptyNoRunHK(d, st, reload) {
-  if (!st?.ready) {
+  if (st && !st.ready) {                                    // st 取不到（网络抖了一下）时不下结论，直接给「立即扫描」
     return h('div', { class: 'empty' }, h('div', { class: 'big' }, '港股个股行情库还没初始化'),
       h('div', {}, '先取成交额前 800 只的名单，再下载 10 年日线，约几分钟（可以随时中断，下次接着下）。初始化后，每天收盘后自动出清单。'),
       h('div', { class: 'row', style: 'justify-content:center;margin-top:12px' }, h('a', { class: 'btn primary', href: '#/settings/data' }, '去设置页初始化')));

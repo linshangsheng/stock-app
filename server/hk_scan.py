@@ -36,6 +36,10 @@ def ensure_calendar(conn) -> dict:
     import exchange_calendars as xc
     years = int(settings.cfg()["history_years"])
     today = date.fromisoformat(mc.today_str("HK"))
+    sig = "|".join(str(x) for x in (today, conn.execute("SELECT MAX(date) FROM index_bar WHERE symbol='HK.HSI'").fetchone()[0],
+                                    conn.execute("SELECT MAX(date) FROM daily_bar WHERE symbol LIKE 'hk.%'").fetchone()[0]))
+    if db.get_meta(conn, "hk_calendar_sig") == sig and db.get_meta(conn, "calendar_source") == "xhkg+data" and mc.trading_days(conn, None, None):
+        return {"source": "xhkg+data", "skipped": True}                # 今天、指数最后一天、个股最后一天都没变：日历不用重建（重建要扫一遍 130 万行日线）
     start, end = today - timedelta(days=365 * (years + 1)), today + timedelta(days=60)
     cal = xc.get_calendar("XHKG")
     s, e = pd.Timestamp(start), pd.Timestamp(end)
@@ -59,6 +63,7 @@ def ensure_calendar(conn) -> dict:
         d += timedelta(days=1)
     mc.store_calendar(conn, rows)
     db.set_meta(conn, "calendar_source", "xhkg+data")
+    db.set_meta(conn, "hk_calendar_sig", sig)
     conn.commit()
     return {"source": "xhkg+data", "days": sum(r[1] for r in rows), "diff": diff[-10:], "n_diff": len(diff)}
 
@@ -126,6 +131,6 @@ def _run(scan_date: str | None) -> dict:
 
 
 def lot_of(board: str | None) -> int | None:
-    """板块 hk400 → 400；hk（没查到）→ None。"""
+    """板块 hk400 → 400；hk1 → 1；hk（没查到）→ None。"""
     hl = execution.hk_lot(board)
-    return hl if hl and hl > 1 else None
+    return hl if hl and isinstance(board, str) and board[2:].isdigit() else None

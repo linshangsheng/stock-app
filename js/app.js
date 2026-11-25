@@ -162,7 +162,8 @@ async function checkAlerts() {
     }
   } catch { /* 未初始化 / 无预警 */ }
 }
-setInterval(checkAlerts, 60000);
+setInterval(() => { if (!document.hidden) checkAlerts(); }, 60000);          // 标签页在后台时不查
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkAlerts(); });
 
 // ---------- 软件更新提示：后端重启后若代码 / 配置变了，顶部出现「点这里刷新」（不必 Ctrl+F5）----------
 let _build = null;
@@ -186,7 +187,8 @@ async function checkUpdate() {
     _build = _build || p.build;
   } catch { /* 后端未启动 */ }
 }
-setInterval(checkUpdate, 60000);
+setInterval(() => { if (!document.hidden) checkUpdate(); }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
 
 // ---------- 全屏 ----------
 // 桌面快捷方式（启动股票.vbs）打开的窗口本身就是全屏的（没有标题栏）。但 Edge 在这种「窗口全屏」下，鼠标移到屏幕最上沿会滑出一条标题栏；

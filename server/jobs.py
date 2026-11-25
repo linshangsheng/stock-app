@@ -26,6 +26,7 @@ class JobManager:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._timer: threading.Timer | None = None
+        self._backoff: dict[str, tuple[int, float]] = {}                 # 市场 -> (连续等不到数据的次数, 下次最早探测时间)
         self.state: dict = {"running": None, "progress": None, "last": {}, "started_at": None, "message": ""}
 
     # ---- 状态 ----
@@ -69,6 +70,8 @@ class JobManager:
                 fn = {"init": self.init, "daily": self.daily_chain, "catch_up": self.catch_up,
                       "backup": lambda **_: backup.run_backup()}[task]
                 res = fn(**kw)
+                if task == "catch_up":
+                    self._note_wait(market, res)
                 if task == "init" and not self._stop.is_set():
                     with db.market_db(market) as c:
                         complete = db.get_meta(c, "init_complete") == "1"
@@ -91,6 +94,15 @@ class JobManager:
                     db.log_job(c, task, "error", f"{type(e).__name__}: {e}")
             finally:
                 self._set(running=None, progress=None)
+
+    def _note_wait(self, market: str, res: dict) -> None:
+        """自动补跑发现上游还没有当日数据：记下来，下一次探测往后推（10 → 20 → 40 → 最多 60 分钟）；等到了数据就清零。"""
+        d = (res or {}).get("daily") or {}
+        if d.get("status") == "waiting_data":
+            n = self._backoff.get(market, (0, 0.0))[0] + 1
+            self._backoff[market] = (n, time.monotonic() + min(60, 10 * 2 ** (n - 1)) * 60)
+        else:
+            self._backoff.pop(market, None)
 
     # ---- 任务 ----
     def init(self, market: str = "CN", limit: int | None = None, sample: int | None = None, resample: bool = False, **_) -> dict:
@@ -435,6 +447,8 @@ class JobManager:
                 return
             for market in ("CN", "US"):                           # 各市场按自己的时区与交易日历独立判断
                 if not settings.auto_update_enabled(market):               # 设置里关掉了这个市场的自动更新：不自动补拉
+                    continue
+                if time.monotonic() < self._backoff.get(market, (0, 0.0))[1]:      # 刚探测过、上游还没有数据：先不重复探测
                     continue
                 with db.market_db(market) as c:
                     if not c.execute("SELECT 1 FROM daily_bar LIMIT 1").fetchone():

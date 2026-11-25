@@ -194,6 +194,27 @@ def portfolio_db():
         conn.close()
 
 
+def analyze_if_stale(market: str, days: int = 14) -> bool:
+    """给查询规划器统计信息（ANALYZE）。没有统计时 SQLite 对「按日期取最近几十天」这类查询常选全表扫描（A 股库 2000 万行 → 一个查询 1~6 秒）；
+    做过一次 ANALYZE 后，K 线页的指数换手率从约 1~6 秒降到 0.2 秒，设置页的数据状态从 1.1 秒降到 0.3 秒。ANALYZE 本身 A 股库约 9 秒、只读为主。
+    两周没做过、或日线行数比上次多了 20% 以上（初始化刚结束）才重做。返回是否真的做了。"""
+    from datetime import date
+    with market_db(market) as c:
+        if not c.execute("SELECT 1 FROM daily_bar LIMIT 1").fetchone():
+            return False
+        rows = c.execute("SELECT MAX(rowid) FROM daily_bar").fetchone()[0] or 0
+        last = get_meta(c, "analyzed_at")
+        base = int(get_meta(c, "analyzed_rows", "0") or 0)
+        fresh = bool(last) and (date.today() - date.fromisoformat(last)).days < days and rows <= base * 1.2 + 1000
+        has_stat = c.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone() is not None
+        if fresh and has_stat:
+            return False
+        c.execute("ANALYZE")
+        set_meta(c, "analyzed_at", date.today().isoformat())
+        set_meta(c, "analyzed_rows", str(rows))
+        return True
+
+
 # ---- 小工具 -------------------------------------------------------------
 
 def get_meta(conn, key: str, default=None):

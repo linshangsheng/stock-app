@@ -9,6 +9,7 @@ server:
   # 有时正好包含 8000（启动日志报 WinError 10013）；18000、28000 不在 Windows 的动态端口范围内，不会被这样保留。
   # 改这里时同步修改「启动股票.vbs」里的 ports。
   fallback_ports: [18000, 28000]
+  ctx_slots: 0             # 页面用的「全市场面板」缓存放几份：0 = 自动（物理内存 >= 6 GB 放 A 股、美股各一份，来回切换市场不用每次重建约 12 秒；内存小只放一份）。2 GB 的云服务器想强制只放一份就写 1
   ssl_certfile: ""         # 本地 HTTPS（可选）：证书与私钥路径；见 tools/make_cert.py 与 docs/使用手册.md
   ssl_keyfile: ""
 
