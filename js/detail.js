@@ -4,7 +4,7 @@ import { get, put, post, del, state } from './api.js';
 import { StockChart } from './chart.js';
 import { createDrawing } from './draw.js';
 import { prefs } from './db.js';
-import { h, clear, fmtPrice, fmtPct, fmtSigned, fmtAmount, fmtNum, dirClass, code, toast, esc, modal, copyText, download } from './util.js';
+import { h, clear, fmtPrice, fmtPct, fmtSigned, fmtAmount, fmtNum, dirClass, code, toast, esc, modal, copyText, download, ico, skeleton } from './util.js';
 import { openTradeForm } from './portfolio.js';
 import { planCard } from './plan.js';
 import { keystatsCard } from './keystats.js';
@@ -12,11 +12,12 @@ import { positionCard, rsCard } from './dayview.js';
 
 let chart = null;
 let draw = null;
+let stickyObs = null;
 const SETUP_CN = { breakout: '突破', pullback: '回踩', vcp: '波动收缩突破', oversold: '强势超跌' };
 let seq = 0;
 
 let ksView = null;
-export function destroyDetail() { draw?.destroy(); draw = null; chart?.destroy(); chart = null; ksView?.destroy(); ksView = null; }
+export function destroyDetail() { stickyObs?.disconnect(); stickyObs = null; draw?.destroy(); draw = null; chart?.destroy(); chart = null; ksView?.destroy(); ksView = null; }
 
 const IND = [
   ['rsi14', 'RSI(14)', v => fmtNum(v, 1)], ['macd_hist', 'MACD 柱', v => fmtSigned(v, 3)], ['vol_ratio', '量比', v => fmtNum(v, 2)],
@@ -32,7 +33,7 @@ export async function showDetail(ctx, symbol, meta = {}) {
   ksView?.destroy(); ksView = null;
   clear(el);
   ctx.setMobileDetail(true);
-  el.append(h('div', { class: 'empty' }, h('span', { class: 'spinner' }), ' 加载 ', symbol, ' …'));
+  el.append(skeleton(1, 'detail'));
   let k;
   try {
     k = await get('/kline', { symbol, period: ctx.detailPeriod || 'D' });
@@ -50,6 +51,15 @@ export async function showDetail(ctx, symbol, meta = {}) {
   const lv = k.levels || {};
   const HK = state.market === 'HK';          // 港股：自选股、预警、持仓、财务、资金流还没做，对应的按钮和卡片不显示
 
+  const toggleWatch = async () => {
+    await put('/watchlist', watched ? { remove: [symbol] } : { add: [{ symbol }] });
+    await ctx.reloadWatch(); toast(watched ? '已移出自选' : '已加入自选', 'ok'); showDetail(ctx, symbol, meta); ctx.refreshList?.();
+  };
+  const openBuy = () => openTradeForm({
+    symbol, name: k.name, side: 'buy', price: lv.scan?.entry_ref ?? last.close, initial_stop: lv.scan?.stop_price, setup: lv.scan?.setup,
+    signal_run_id: lv.scan?.run_id, planned_trigger: lv.scan?.trigger_price, shares: lv.scan?.shares, risk_amount: lv.scan?.op?.risk_budget ?? lv.scan?.risk_amount, onDone: () => ctx.refreshList?.(),
+  });
+
   const head = h('div', { class: 'quote-head' },
     h('div', {},
       h('div', { class: 'row' }, h('h1', {}, k.name), h('span', { class: 'muted num' }, code(symbol)),
@@ -62,15 +72,20 @@ export async function showDetail(ctx, symbol, meta = {}) {
         `${k.asof_bar} 收盘　今开 ${fmtPrice(last.open)}　最高 ${fmtPrice(last.high)}　最低 ${fmtPrice(last.low)}　成交额 ${fmtAmount(last.amount)}`,
         k._stale ? h('span', { class: 'badge warn', style: 'margin-left:8px' }, '数据延迟（离线快照）') : null)),
     HK ? null : h('div', { class: 'row wrap' },
-      h('button', { class: 'btn', onclick: async () => {
-        await put('/watchlist', watched ? { remove: [symbol] } : { add: [{ symbol }] });
-        await ctx.reloadWatch(); toast(watched ? '已移出自选' : '已加入自选', 'ok'); showDetail(ctx, symbol, meta); ctx.refreshList?.();
-      } }, watched ? '★ 已自选' : '☆ 加自选'),
-      h('button', { class: 'btn', title: '价格 / 涨跌幅预警（仅页面打开时生效）', onclick: () => alertDlg(symbol, k.name, last.close) }, '⏰ 预警'),
-      h('button', { class: 'btn primary', onclick: () => openTradeForm({
-        symbol, name: k.name, side: 'buy', price: lv.scan?.entry_ref ?? last.close, initial_stop: lv.scan?.stop_price, setup: lv.scan?.setup,
-        signal_run_id: lv.scan?.run_id, planned_trigger: lv.scan?.trigger_price, shares: lv.scan?.shares, risk_amount: lv.scan?.op?.risk_budget ?? lv.scan?.risk_amount, onDone: () => ctx.refreshList?.(),
-      }) }, '记录买入')));
+      h('button', { class: 'btn btn-ico' + (watched ? ' on-star' : ''), onclick: toggleWatch }, ico(watched ? 'starFill' : 'star'), watched ? '已自选' : '加自选'),
+      h('button', { class: 'btn btn-ico', title: '价格 / 涨跌幅预警（仅页面打开时生效）', onclick: () => alertDlg(symbol, k.name, last.close) }, ico('bell'), '预警'),
+      h('button', { class: 'btn primary', onclick: openBuy }, '记录买入')));
+
+  // 向下滚动看财务/资金流时自动吸顶的迷你报价条（Apple Stocks 风格）
+  const stickyBar = h('div', { class: 'sticky-quote', hidden: true },
+    h('div', { class: 'row', style: 'gap:8px;min-width:0' },
+      h('b', { style: 'white-space:nowrap' }, k.name),
+      h('span', { class: 'small muted num' }, code(symbol)),
+      h('span', { class: 'num ' + dirClass(chg), style: 'font-weight:700' }, fmtPrice(last.close)),
+      h('span', { class: 'small num ' + dirClass(chg) }, fmtPct(pct))),
+    HK ? null : h('div', { class: 'row', style: 'gap:6px' },
+      h('button', { class: 'btn sm btn-ico' + (watched ? ' on-star' : ''), onclick: toggleWatch }, ico(watched ? 'starFill' : 'star'), watched ? '已自选' : '自选'),
+      h('button', { class: 'btn sm primary', onclick: openBuy }, '记录买入')));
 
   // 清单信息卡
   const info = [];
@@ -93,24 +108,29 @@ export async function showDetail(ctx, symbol, meta = {}) {
   const kind0 = chart?.subKind === 'rs' && !k.rs ? 'macd' : (chart?.subKind || 'macd');       // 换一只股票，副图保持上次选的
   const bollOn0 = prefs.get('chartBoll', false);
   const boxOn0 = prefs.get('chartBox10', false);
+  let drawOpen = prefs.get('detailDrawOpen', false);
+  const drawBar = h('div', { class: 'chart-tools draw-tray', hidden: !drawOpen });
+  const drawToggle = h('button', { class: 'btn sm btn-ico' + (drawOpen ? ' primary' : ''), title: '展开/收起画线、水平线与测距尺子', onclick: e => {
+    drawOpen = !drawOpen; prefs.set('detailDrawOpen', drawOpen); drawBar.hidden = !drawOpen; e.currentTarget.classList.toggle('primary', drawOpen);
+  } }, ico('pencil'), '画线');
   const bollBtn = h('button', { class: 'btn sm' + (bollOn0 ? ' primary' : ''), title: '叠加 20 日布林带上下轨（±2σ）', onclick: e => {
     const on = !chart?.showBoll; chart?.setBoll(on); e.currentTarget.classList.toggle('primary', on);
   } }, '布林带');
   const boxBtn = k.box10 ? h('button', { class: 'btn sm' + (boxOn0 ? ' primary' : ''), title: `近 10 个交易日（${k.box10.from}~${k.box10.to}）收缩箱体上下沿，振幅 ${(k.box10.width_pct * 100).toFixed(1)}%`, onclick: e => {
     const on = !chart?.showBox10; chart?.setBox10(on); e.currentTarget.classList.toggle('primary', on);
   } }, '10日箱体') : null;
-  const tools = h('div', { class: 'chart-tools' },
+  const tools = h('div', { class: 'chart-tools hero-tools' },
     seg([['D', '日K'], ['W', '周K']], ctx.detailPeriod || 'D', v => { ctx.detailPeriod = v; showDetail(ctx, symbol, meta); }),
     seg([['macd', 'MACD'], ['rsi', 'RSI'], ...(k.rs ? [['rs', '相对大盘']] : [])], kind0, v => chart?.setSub(v)),
-    bollBtn, boxBtn,
+    bollBtn, boxBtn, drawToggle,
     h('button', { class: 'btn sm', title: '把当前图表导出为 PNG（分享图片）', onclick: () => exportImage(k.name, symbol) }, '导出图片'),
     h('button', { class: 'btn sm', title: '复制行情摘要文本', onclick: () => copyText(summaryText(k, last, chg, pct, lv)) }, '复制摘要'),
     h('span', { class: 'hint' }, adjLabel(k)));
-  const drawBar = h('div', { class: 'chart-tools' });
-  const drawLegend = h('div', { class: 'pane-body', style: 'padding-top:8px;padding-bottom:0' });
+  const drawLegend = h('div', { class: 'hero-legend' });
   const mainEl = h('div', { class: 'chart-main' });
   const subEl = h('div', { class: 'chart-sub' });
   const box = h('div', { class: 'chart-box' }, mainEl, subEl);
+  const heroCard = h('div', { class: 'detail-hero' }, head, tools, drawBar, box, drawLegend);
   const ind = h('div', { class: 'ind-grid' }, IND.map(([key, label, f]) => {
     const v = k.indicators?.[key];
     return kv(label, v == null ? '—' : f(v), key.startsWith('ret') || key === 'rs_20' ? dirClass(v) : '');
@@ -121,7 +141,7 @@ export async function showDetail(ctx, symbol, meta = {}) {
   const plan = lv.scan ? planCard(lv.scan, () => showDetail(ctx, symbol, meta)) : null;
   const subSeg = tools.querySelectorAll('.seg')[1];
   const showRs = () => { subSeg?.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.textContent === '相对大盘')); chart?.setSub('rs'); box.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); };
-  el.append(topBar(ctx), head, plan, ...info, tools, drawBar, box, drawLegend, h('div', { class: 'pane-body' }, positionCard(k.position), rsCard(k.rs, k.bench_name, showRs, k.period), h('h3', { style: 'margin:14px 0 8px' }, '关键指标'), ind, finBox, flowBox,
+  el.append(stickyBar, topBar(ctx), heroCard, plan, h('div', { class: 'pane-body' }, ...info, positionCard(k.position), rsCard(k.rs, k.bench_name, showRs, k.period), h('h3', { style: 'margin:14px 0 8px' }, '关键指标'), ind, finBox, flowBox,
     h('p', { class: 'hint mt' }, '指标全部由后端 features.py 统一计算（口径见需求书 3.6.1），前端只做展示。价格为前复权。')));
   if (state.market === 'US') {                         // 美股：Yahoo 关键统计（含 Forward P/E 历史、利润率、增速、自由现金流）
     ksView?.destroy();
@@ -129,6 +149,11 @@ export async function showDetail(ctx, symbol, meta = {}) {
     finBox.append(ksView.el);
   } else if (!HK) renderFin(finBox, symbol);
   if (!HK) renderFlow(flowBox, symbol);
+  stickyObs?.disconnect(); stickyObs = null;
+  if ('IntersectionObserver' in window) {
+    stickyObs = new IntersectionObserver(([ent]) => { stickyBar.hidden = ent.isIntersecting; }, { root: el, threshold: 0 });
+    stickyObs.observe(head);
+  }
   draw?.destroy(); draw = null;
   chart?.destroy(); chart = null;
   chart = new StockChart(mainEl, subEl);

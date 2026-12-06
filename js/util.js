@@ -148,8 +148,36 @@ const ICONS = {
   archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="17" height="5" rx="1.5"/><path d="M5 9v9.5A1.5 1.5 0 006.5 20h11a1.5 1.5 0 001.5-1.5V9M10 13h4"/></svg>',
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.2"/></svg>',
   user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20c.8-3.6 3.9-5.5 7.5-5.5s6.7 1.9 7.5 5.5"/></svg>',
-  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.3"/><path d="M2.8 19.5c.7-3.2 3.3-4.8 6.2-4.8s5.5 1.6 6.2 4.8"/><path d="M16 5.6a3.3 3.3 0 010 5.8M18 14.9c1.8.6 3 2.1 3.4 4.6"/></svg>'
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.3"/><path d="M2.8 19.5c.7-3.2 3.3-4.8 6.2-4.8s5.5 1.6 6.2 4.8"/><path d="M16 5.6a3.3 3.3 0 010 5.8M18 14.9c1.8.6 3 2.1 3.4 4.6"/></svg>',
+  expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
+  contrast: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 010 17z" fill="currentColor" stroke="none"/></svg>',
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 10a5.5 5.5 0 0111 0c0 4.5 1.8 6 2.5 6.5H4c.7-.5 2.5-2 2.5-6.5"/><path d="M10 19.5a2 2 0 004 0"/></svg>',
+  bars: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 19V11M12 19V5M19 19v-8"/></svg>',
+  tag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11V5.5A1.5 1.5 0 015.5 4H11l8.5 8.5a1.5 1.5 0 010 2.1l-4.9 4.9a1.5 1.5 0 01-2.1 0L4 11z"/><circle cx="8.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/></svg>',
+  layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l8.5 4.5L12 13 3.5 8.5 12 4z"/><path d="M3.5 12.5L12 17l8.5-4.5M3.5 16.5L12 21l8.5-4.5"/></svg>',
+  trend: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l5.5-5.5 4 4L20 9"/><path d="M15 9h5v5"/></svg>',
+  briefcase: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="17" height="12.5" rx="2.5"/><path d="M9 7V5.5A1.5 1.5 0 0110.5 4h3A1.5 1.5 0 0115 5.5V7M3.5 12h17"/></svg>',
+  pencil: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4.2-1.1L19 8.1a2 2 0 00-2.8-2.8L5.4 16.1 4 20z"/><path d="M14.5 6.8l2.7 2.7"/></svg>',
+  starFill: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.2l2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.9-5.4 2.9 1-6-4.3-4.2 6-.9z"/></svg>',
 };
+
+export function ico(name, cls = 'ui-ico') {
+  return h('i', { class: cls, 'aria-hidden': 'true', html: ICONS[name] || '' });
+}
+
+export function skeleton(rows = 4, kind = 'list') {
+  if (kind === 'detail') {
+    return h('div', { class: 'skel-page' },
+      h('div', { class: 'skel-card' },
+        h('div', { class: 'skel', style: 'width:34%;height:22px' }),
+        h('div', { class: 'skel mt-s', style: 'width:48%;height:32px' }),
+        h('div', { class: 'skel mt', style: 'width:100%;height:300px;border-radius:12px' })),
+      h('div', { class: 'grid c4 mt' }, ...Array.from({ length: 4 }, () => h('div', { class: 'skel', style: 'height:54px;border-radius:10px' }))));
+  }
+  return h('div', { class: 'skel-list' }, ...Array.from({ length: rows }, () => h('div', { class: 'skel-row' },
+    h('div', { class: 'row between' }, h('div', { class: 'skel', style: 'width:42%;height:15px' }), h('div', { class: 'skel', style: 'width:18%;height:15px' })),
+    h('div', { class: 'skel mt-s', style: 'width:72%;height:11px' }))));
+}
 /** 滑动开关（开 = 绿色、关 = 白色，里面写着「开 / 关」）。onChange(新状态)；返回的按钮上有 .set(true|false) 可以在外面改状态（比如保存失败时还原）。 */
 export function switchEl(on, onChange, label = '') {
   const txt = h('span', { class: 'sw-txt' }, on ? '开' : '关');
