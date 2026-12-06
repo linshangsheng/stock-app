@@ -84,19 +84,52 @@ async function route() {
 }
 window.addEventListener('hashchange', route);
 
-// ---------- 市场切换 ----------
-/** 让「滑块」跟着当前选中的市场（--i = 第几个）；第一次同步之后才开启滑动动画，打开页面时不会从第一个滑过去。 */
-function syncMarketSwitch() {
-  const sw = $('.market-switch'), i = [...$$('.market-switch button')].findIndex(x => x.classList.contains('on'));
-  sw.style.setProperty('--i', String(Math.max(0, i)));
-  if (!sw.classList.contains('anim')) setTimeout(() => sw.classList.add('anim'), 80);
+// ---------- 市场切换（单颗液态玻璃圆钮 + macOS 毛玻璃浮层）----------
+const MARKET_ORB_LABEL = { CN: 'A股', HK: '港股', US: '美股' };
+const marketOrb = $('#market-orb'), marketPop = $('#market-pop');
+function closeMarketPop() {
+  if (!marketPop || marketPop.hidden) return;
+  marketPop.hidden = true;
+  marketOrb?.setAttribute('aria-expanded', 'false');
 }
-$$('.market-switch button').forEach(b => b.addEventListener('click', async () => {
+function openMarketPop() {
+  if (!marketPop || !marketOrb) return;
+  const r = marketOrb.getBoundingClientRect();
+  marketPop.hidden = false;
+  if (window.innerWidth <= 860) {
+    marketPop.style.left = Math.max(12, Math.round((window.innerWidth - 204) / 2)) + 'px';
+    marketPop.style.top = Math.round(r.bottom + 8) + 'px';
+  } else {
+    marketPop.style.left = Math.round(r.right + 10) + 'px';
+    marketPop.style.top = Math.round(Math.max(10, r.top)) + 'px';
+  }
+  marketOrb.setAttribute('aria-expanded', 'true');
+}
+function syncMarketSwitch() {
+  const btns = [...$$('.market-pop button[data-market]')];
+  const i = Math.max(0, btns.findIndex(x => x.classList.contains('on')));
+  const cur = btns[i]?.dataset.market || state.market || 'CN';
+  btns.forEach(x => x.setAttribute('aria-selected', x.classList.contains('on') ? 'true' : 'false'));
+  const txt = marketOrb?.querySelector('.orb-txt');
+  if (txt) txt.textContent = MARKET_ORB_LABEL[cur] || cur;
+  const ico = marketOrb?.querySelector('.mt-ico');
+  if (ico) ico.textContent = cur;
+}
+marketOrb?.addEventListener('click', e => {
+  e.stopPropagation();
+  if (marketPop?.hidden) openMarketPop(); else closeMarketPop();
+});
+document.addEventListener('click', e => { if (!e.target.closest('#market-switch')) closeMarketPop(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMarketPop(); });
+window.addEventListener('resize', closeMarketPop);
+$$('.market-pop button[data-market]').forEach(b => b.addEventListener('click', async () => {
+  closeMarketPop();
+  if (state.market === b.dataset.market) return;
   state.market = b.dataset.market;
   prefs.set('market', state.market);
   setMarketFmt(state.market);
   refreshDemoBadge();
-  $$('.market-switch button').forEach(x => x.classList.toggle('on', x === b));
+  $$('.market-pop button[data-market]').forEach(x => x.classList.toggle('on', x === b));
   syncMarketSwitch();
   applyColors();
   await ctx.reloadWatch();
@@ -248,7 +281,7 @@ if (fsSupported) {
   const saved = prefs.get('market', 'CN');
   if (saved === 'US' || saved === 'CN' || saved === 'HK') {
     state.market = saved; setMarketFmt(saved);
-    $$('.market-switch button').forEach(x => x.classList.toggle('on', x.dataset.market === saved));
+    $$('.market-pop button[data-market]').forEach(x => x.classList.toggle('on', x.dataset.market === saved));
     syncMarketSwitch();
   }
   applyTheme(); applyColors();

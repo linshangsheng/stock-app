@@ -46,10 +46,28 @@ if (/[?&]splash=1/.test(location.search)) {
       <img src="favicon.svg" width="24" height="24" alt="" aria-hidden="true">
       <span>顺势</span>
     </div>
-    <div class="market-switch" role="tablist" aria-label="市场">
-      <button data-market="CN" class="on" role="tab">A股</button>
-      <button data-market="HK" role="tab">港股</button>
-      <button data-market="US" role="tab">美股</button>
+    <div class="market-switch" id="market-switch">
+      <button type="button" class="market-tile" id="market-orb" aria-haspopup="listbox" aria-expanded="false" aria-label="切换市场" title="切换市场（A股 / 港股 / 美股）">
+        <span class="mt-ico" aria-hidden="true">CN</span>
+        <span class="mt-lbl"><span class="orb-txt">A股</span><span class="mt-caret" aria-hidden="true">▾</span></span>
+      </button>
+      <div class="market-pop" id="market-pop" role="listbox" aria-label="选择市场" hidden>
+        <button type="button" data-market="CN" class="on" role="option" aria-selected="true">
+          <span class="mp-badge">CN</span>
+          <span class="mp-info"><b>A股</b><small>沪深 · 红涨绿跌</small></span>
+          <span class="mp-chk" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" data-market="HK" role="option" aria-selected="false">
+          <span class="mp-badge">HK</span>
+          <span class="mp-info"><b>港股</b><small>恒生 / 主板 · 红涨绿跌</small></span>
+          <span class="mp-chk" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" data-market="US" role="option" aria-selected="false">
+          <span class="mp-badge">US</span>
+          <span class="mp-info"><b>美股</b><small>标普 / 纳指 · 绿涨红跌</small></span>
+          <span class="mp-chk" aria-hidden="true">✓</span>
+        </button>
+      </div>
     </div>
     <a href="#/kline" data-nav="kline"><i data-ico="candle"></i><span>K线</span></a>
     <a href="#/screener" data-nav="screener"><i data-ico="radar"></i><span>选股</span></a>
