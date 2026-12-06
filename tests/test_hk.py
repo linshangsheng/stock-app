@@ -300,3 +300,21 @@ def test_both_sources_failing_is_reported_with_both_reasons(demo_env, monkeypatc
     assert set(r["rows"]) == {"HK.HSI", "HK.HSTECH"} and len(r["errors"]) == 1
     e = r["errors"][0]
     assert e.startswith("HK.HSCEI") and "东方财富 ConnectionError" in e and "RemoteDisconnected" in e and "腾讯" in e   # 两个源各自的原因都写出来
+
+
+def test_auto_due_catches_up_on_weekend_when_stale_and_ignores_manual_index_only(demo_env):
+    """周末 / 盘前如果库内已有个股数据但落后于上周五收盘，自动更新应立刻补跑；手动只刷指数（stocks=None）不应拦截自动补跑。"""
+    with db.market_db("HK") as c:
+        c.execute("INSERT INTO daily_bar(symbol,date,open,high,low,close,volume,amount,adj_factor,adj_close,trade_status,source) "
+                  "VALUES('hk.00700','2026-11-26',1,1,1,1,100,100,1,1,1,'yfinance')")
+        db.set_meta(c, "data_asof", "2026-11-26")
+        # 模拟周日手动点了一次「立即更新港股数据」（只刷指数，stocks=None）
+        db.set_meta(c, hk.META, json.dumps({"day": "2026-12-06", "ok": True, "source": "manual", "stocks": None, "at": datetime.now().isoformat(timespec="seconds")}))
+        c.commit()
+        assert hk.auto_due(c, at(2026, 12, 6, 18, 30)) is True          # 周日 18:30，落后于周五 12-04 -> 应补跑
+        # 补到周五 12-04 并完成扫描后，周日不再重复跑
+        c.execute("INSERT INTO daily_bar(symbol,date,open,high,low,close,volume,amount,adj_factor,adj_close,trade_status,source) "
+                  "VALUES('hk.00700','2026-12-04',1,1,1,1,100,100,1,1,1,'yfinance')")
+        db.set_meta(c, "data_asof", "2026-12-04")
+        c.commit()
+        assert hk.auto_due(c, at(2026, 12, 6, 18, 30)) is False

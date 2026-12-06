@@ -185,17 +185,53 @@ def last_refresh(conn) -> dict:
         return {}
 
 
+def _target_closed_day(n: datetime) -> str:
+    """港股最近一个应已收盘的工作日（16:45 HKT 后算当天，周末或盘前退回上一个工作日）。"""
+    d = n.date()
+    if n.weekday() < 5 and (n.hour, n.minute) >= CLOSE_HHMM:
+        return d.isoformat()
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
 def auto_due(conn, now: datetime | None = None) -> bool:
-    """自动更新要不要现在做：工作日、港股收盘后（16:45 起）、今天还没成功更新过；失败的话 3 小时后再试。
-    港股的公共假期没有内置日历：假期那天取回来没有新的一天，也算做过，不会反复取。"""
+    """自动更新要不要现在做：
+    1) 工作日收盘后（16:45 起）若今天还没成功跑完自动更新，则执行；失败 3 小时后重试。
+    2) 周末或盘前打开软件时，若库内已有数据但落后于最近一个已收盘交易日（例如工作日未开机漏跑），也会立刻补跑（失败同样 3 小时后重试）。
+    注：手动「立即更新港股数据」只刷指数与估值（stocks=None），在已初始化个股行情库时不计作今日自动更新已完成。"""
     n = (now or datetime.now(HKT)).astimezone(HKT)
+    today = n.date().isoformat()
+    target = _target_closed_day(n)
+    info = last_refresh(conn)
+    has_lib = conn.execute("SELECT 1 FROM daily_bar WHERE symbol LIKE 'hk.%' LIMIT 1").fetchone() is not None
+    has_idx = conn.execute("SELECT 1 FROM index_bar LIMIT 1").fetchone() is not None
+
+    # 判断本地数据是否落后于最近一个应已收盘交易日（需要补跑）
+    stale = False
+    if has_lib:
+        bars_last = conn.execute("SELECT MAX(date) FROM daily_bar WHERE symbol LIKE 'hk.%'").fetchone()[0] or ""
+        asof = db.get_meta(conn, "data_asof") or ""
+        stale = bars_last < target or asof < target
+    elif has_idx:
+        idx_last = conn.execute("SELECT MAX(date) FROM index_bar").fetchone()[0] or ""
+        stale = idx_last < target
+
+    # 当日冷却：同一天内刚跑过自动更新（成功且覆盖了目标日，或失败未满 3 小时）不再重复触发
+    same_day = info.get("day") == today
+    is_auto = info.get("source") in (None, "auto")
+    if same_day and info.get("ok") and (not has_lib or (is_auto and info.get("stocks") is not None)):
+        if not stale:
+            return False
+    if same_day and info.get("at") and (not info.get("ok") or (is_auto and stale)):
+        if (datetime.now() - datetime.fromisoformat(info["at"])).total_seconds() <= 3 * 3600:
+            return False
+
+    if stale:
+        return True
     if n.weekday() >= 5 or (n.hour, n.minute) < CLOSE_HHMM:
         return False
-    info = last_refresh(conn)
-    if info.get("day") == n.date().isoformat() and info.get("ok"):
-        return False
-    if info.get("at") and info.get("day") == n.date().isoformat():
-        return (datetime.now() - datetime.fromisoformat(info["at"])).total_seconds() > 3 * 3600
     return True
 
 

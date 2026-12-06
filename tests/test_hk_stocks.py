@@ -254,3 +254,26 @@ def test_auto_refresh_also_updates_stocks_only_when_library_is_ready(loaded, mon
         c.commit()
         hk.refresh_all(c, "auto")
         assert seen == [1] and scans == [1]                                               # 行情库还没初始化：不会自己去下 10 年日线，也不扫描
+
+
+def test_refresh_universe_refuses_truncated_list_and_manual_update_triggers_scan(demo_env, monkeypatch):
+    """东财限流中途断开导致名单远小于原池时，拒绝覆盖旧名单；手动点「更新日线」完成后自动刷新港股选股清单。"""
+    monkeypatch.setattr(hk_stocks, "_get_json", fake_json(total=200))
+    monkeypatch.setattr(hk_stocks, "_download", fake_download(days=30))
+    with db.market_db("HK") as c:
+        hk_stocks.refresh_universe(c, top=200)
+        assert c.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1").fetchone()[0] == 200
+        # 模拟第 2 页限流只拿到 100 只（< 200 * 0.7）
+        monkeypatch.setattr(hk_stocks, "_get_json", fake_json(total=200, fail_page=2))
+        with pytest.raises(RuntimeError, match="保留旧名单"):
+            hk_stocks.refresh_universe(c, top=200)
+        assert c.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1").fetchone()[0] == 200
+        hk_stocks.download_bars(c, hk_stocks._symbols(c)[:20])
+
+    scans = []
+    from server import hk_scan
+    monkeypatch.setattr(hk_scan, "run", lambda *a, **k: scans.append(1) or {"scan_date": "2026-11-06", "official": True})
+    monkeypatch.setattr(hk_stocks, "_get_json", fake_json(total=200))
+    assert hk_stocks.start_job("update")["ok"]
+    s = wait_job()
+    assert s["error"] is None and scans == [1]

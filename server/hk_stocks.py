@@ -95,6 +95,9 @@ def refresh_universe(conn, top: int = UNIVERSE_TOP, stop=None, progress=None) ->
     items = fetch_list(top, stop, progress)
     if not items:
         raise RuntimeError("没有取到港股名单（网络或数据源暂时不可用）")
+    prev_l1 = conn.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1 AND symbol LIKE 'hk.%'").fetchone()[0]
+    if prev_l1 > 0 and len(items) < min(top, prev_l1) * 0.7:
+        raise RuntimeError(f"只取到 {len(items)} 只港股名单（原池 {prev_l1} 只），疑似数据源限流中断，保留旧名单")
     today = date.today().isoformat()
     conn.execute("UPDATE securities SET in_l1=0 WHERE symbol LIKE 'hk.%'")
     conn.executemany("INSERT INTO securities(symbol,name,board,status,in_l1,l1_asof,sec_type) VALUES(?,?,?,?,1,?,'stock') "
@@ -251,7 +254,15 @@ def start_job(kind: str) -> dict:
                          "failed": len(failed), "result": {k: (v if not isinstance(v, dict) else {a: b for a, b in v.items() if a != "failed"}) for k, v in res.items()}}
                 db.set_meta(c, META_STATE, json.dumps(state, ensure_ascii=False))
                 c.commit()
-                _set(message="已停止（下次接着做）" if _job["stop"] else "完成" if not failed else f"完成，但有 {len(failed)} 只下载失败（再点一次会重试这些）", errors=failed[:20])
+                do_scan = (kind == "update") and not _job["stop"] and library_ready(c)
+            if do_scan:
+                _set(message="日线更新完成，正在刷新港股选股清单…")
+                try:
+                    from . import hk_scan
+                    hk_scan.run()
+                except Exception:  # noqa: BLE001 - 选股失败不影响日线更新完成状态
+                    log.exception("hk post-update scan failed")
+            _set(message="已停止（下次接着做）" if _job["stop"] else "完成" if not failed else f"完成，但有 {len(failed)} 只下载失败（再点一次会重试这些）", errors=failed[:20])
         except Exception as e:  # noqa: BLE001 - 后台任务不能把进程带崩
             log.exception("hk stocks job failed")
             _set(error=f"{type(e).__name__}: {str(e)[:200]}", message="失败")
