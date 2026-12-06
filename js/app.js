@@ -44,7 +44,7 @@ function applyTheme() {
   const t = prefs.get('theme', 'auto');
   const dark = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#0a0d13' : '#f2f4f8');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#0b0e17' : '#f2f4f8');
   themeChanged();
   restyleCharts();                               // 行情页等其他图表：刷新底色 / 网格 / 文字 / K 线涨跌色
 }
@@ -213,6 +213,34 @@ if (fsSupported) {
     const b = $('#fs-btn'); if (b) b.title = isFs() ? '退出全屏（Esc）' : '全屏';
   });
 }
+
+// ---------- 桌面端可拖拽分栏（记忆左栏宽度，双击恢复默认 440px）----------
+(function initSplitter() {
+  const mainEl = $('#main');
+  if (!mainEl) return;
+  const setW = w => {
+    const v = Math.max(320, Math.min(620, Math.round(w)));
+    document.documentElement.style.setProperty('--list-w', v + 'px');
+    prefs.set('listWidth', v);
+  };
+  const savedW = prefs.get('listWidth', 0);
+  if (savedW >= 320 && savedW <= 620) document.documentElement.style.setProperty('--list-w', savedW + 'px');
+  const bar = h('div', { class: 'col-resizer', title: '拖动调整左栏宽度（双击恢复默认）' });
+  mainEl.append(bar);
+  let drag = null;
+  bar.addEventListener('pointerdown', e => {
+    if (window.innerWidth <= 860) return;
+    e.preventDefault();
+    drag = { x0: e.clientX, w0: ctx.listEl.getBoundingClientRect().width };
+    bar.classList.add('dragging');
+    bar.setPointerCapture?.(e.pointerId);
+  });
+  bar.addEventListener('pointermove', e => { if (drag) setW(drag.w0 + e.clientX - drag.x0); });
+  const stop = () => { if (!drag) return; drag = null; bar.classList.remove('dragging'); };
+  bar.addEventListener('pointerup', stop);
+  bar.addEventListener('pointercancel', stop);
+  bar.addEventListener('dblclick', () => setW(440));
+})();
 
 // ---------- 启动 ----------
 (async function boot() {

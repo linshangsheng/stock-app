@@ -420,12 +420,13 @@ export const settingsView = {
     }
 
 
-    // ---------- 邮件提醒：默认不发送；填好发件邮箱 + 授权码 + 收件邮箱并打开开关才会发 ----------
+    // ---------- 提醒推送（邮件 + Webhook）：默认不发送；配好任一通道并打开开关才会发 ----------
     async function renderNotify() {
       let n = null;
       try { n = await get('/notify', {}, { market: false, cache: false }); } catch (e) { clear(secNotify); secNotify.append(h('div', { class: 'alert bad' }, e.message)); return; }
       clear(secNotify);
-      const f = { enabled: n.enabled, sender: n.sender, password: '', recipients: n.recipients, host: n.host, port: n.port, security: n.security, events: { ...n.events } };
+      const f = { enabled: n.enabled, sender: n.sender, password: '', recipients: n.recipients, host: n.host, port: n.port, security: n.security, events: { ...n.events },
+        webhook_enabled: !!n.webhook_enabled, webhook_url: '', webhook_type: n.webhook_type || 'auto', clear_webhook_url: false };
       const tip = h('div', { class: 'hint mt-s' }, n.preset?.tip || '');
       const host = h('input', { type: 'text', value: f.host, placeholder: '例如 smtp.qq.com', style: 'width:200px', oninput: e => { f.host = e.target.value; } });
       const port = h('input', { type: 'number', value: f.port, style: 'width:90px', oninput: e => { f.port = e.target.value; } });
@@ -437,33 +438,53 @@ export const settingsView = {
         if (p.host && !f.host) { f.host = p.host; f.port = p.port; f.security = p.security; host.value = p.host; port.value = p.port; sec.value = p.security; }
       };
       const save = async () => {
-        const body = { enabled: f.enabled, sender: f.sender, recipients: f.recipients, host: f.host, port: f.port, security: f.security, events: f.events };
+        const body = { enabled: f.enabled, sender: f.sender, recipients: f.recipients, host: f.host, port: f.port, security: f.security, events: f.events,
+          webhook_enabled: f.webhook_enabled, webhook_type: f.webhook_type };
         if (f.password) body.password = f.password;
+        if (f.webhook_url) body.webhook_url = f.webhook_url;
+        else if (f.clear_webhook_url) body.clear_webhook_url = true;
         try { await put('/notify', body, { market: false }); toast('已保存', 'ok'); renderNotify(); return true; }
         catch (e) { toast(e.message, 'bad'); return false; }
       };
       const chk = (label, key) => h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: f.events[key] ? true : null, onchange: e => { f.events[key] = e.target.checked; } }), label);
-      secNotify.append(h('div', { class: 'card-title' }, h('h2', {}, '邮件提醒'), h('span', { class: 'badge ' + (n.ready ? 'ok' : '') }, n.status)),
-        h('p', { class: 'small muted' }, '默认不发送任何邮件。填好下面三项并打开开关后，每天盘后任务链跑完会检查一次，有这些事才发：恐慌日（本轮第几个恐慌日、今天买预算的 1/10）、宽基 ETF 规则明天开盘的买卖信号、需要处理的持仓。同一件事同一个交易日只发一封。'),
-        h('div', { class: 'form-grid mt' },
+      const wType = h('select', { onchange: e => { f.webhook_type = e.target.value; } },
+        [['auto', '自动识别（推荐）'], ['wecom', '企业微信机器人'], ['feishu', '飞书机器人'], ['dingtalk', '钉钉机器人'], ['bark', 'Bark（iOS）'], ['generic', '通用 JSON']].map(([v, l]) => h('option', { value: v, selected: v === f.webhook_type ? true : null }, l)));
+      secNotify.append(h('div', { class: 'card-title' }, h('h2', {}, '提醒推送（邮件 / Webhook）'),
+        h('div', { class: 'row', style: 'gap:6px' }, h('span', { class: 'badge ' + (n.ready ? 'ok' : '') }, '邮件：' + n.status), h('span', { class: 'badge ' + (n.webhook_ready ? 'ok' : '') }, 'Webhook：' + (n.webhook_status || '未开启')))),
+        h('p', { class: 'small muted' }, '默认不发送任何提醒。配好邮件或 Webhook 任一通道并打开开关后，每天盘后任务链跑完会检查一次，有事才发：恐慌日、宽基 ETF 明天开盘买卖信号、需要处理的持仓。同一件事同一交易日只发一次。'),
+        h('div', { class: 'row wrap mt', style: 'gap:16px' }, h('b', { class: 'small' }, '触发事件（共用）：'), chk('恐慌日', 'panic'), chk('ETF 规则信号', 'etf'), chk('需要处理的持仓', 'positions')),
+        h('h3', { class: 'mt' }, '方式一：Webhook 手机 / 群机器人推送（免配 SMTP，推荐）'),
+        h('div', { class: 'form-grid mt-s' },
+          h('div', { class: 'f full' }, h('span', {}, 'Webhook 推送开关'), h('div', { class: 'row', style: 'gap:10px' }, switchEl(f.webhook_enabled, v => { f.webhook_enabled = v; }, 'Webhook 推送'),
+            n.webhook_detected ? h('span', { class: 'badge accent' }, '已识别：' + n.webhook_detected) : null)),
+          h('label', { class: 'f full' }, h('span', {}, n.webhook_url_set ? 'Webhook 地址（已保存；留空 = 保持不变）' : 'Webhook 地址（企微 / 飞书 / 钉钉 / Bark 等）'),
+            h('input', { type: 'password', placeholder: n.webhook_url_set ? '••••••••（已加密保存在本机配置）' : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...', autocomplete: 'new-password', oninput: e => { f.webhook_url = e.target.value.trim(); f.clear_webhook_url = false; } })),
+          h('label', { class: 'f' }, h('span', {}, '消息协议'), wType),
+          n.webhook_url_set ? h('div', { class: 'f', style: 'justify-content:flex-end' }, h('button', { class: 'btn sm danger', onclick: () => { f.clear_webhook_url = true; f.webhook_url = ''; f.webhook_enabled = false; save(); } }, '清除已保存地址')) : null),
+        h('h3', { class: 'mt' }, '方式二：邮件提醒（SMTP）'),
+        h('div', { class: 'form-grid mt-s' },
           h('div', { class: 'f full' }, h('span', {}, '邮件提醒开关'), h('div', { class: 'row', style: 'gap:10px' }, switchEl(f.enabled, v => { f.enabled = v; }, '邮件提醒'), h('span', { class: 'hint' }, '改完点下面的「保存」才生效'))),
           h('label', { class: 'f' }, h('span', {}, '发件邮箱（用它来发信）'), h('input', { type: 'text', value: f.sender, placeholder: 'you@qq.com', onchange: e => { f.sender = e.target.value.trim(); applyPreset(); } })),
           h('label', { class: 'f' }, h('span', {}, n.password_set ? '授权码（已保存；留空 = 保持不变）' : '授权码'), h('input', { type: 'password', placeholder: n.password_set ? '••••••••' : '邮箱网页里生成的授权码', autocomplete: 'new-password', oninput: e => { f.password = e.target.value; } })),
           h('label', { class: 'f full' }, h('span', {}, '收件邮箱（多个用逗号分隔；留空 = 发给自己）'), h('input', { type: 'text', value: f.recipients, placeholder: '留空 = 发给发件邮箱', oninput: e => { f.recipients = e.target.value; } }))),
         tip,
-        h('div', { class: 'row wrap mt', style: 'gap:16px' }, h('b', { class: 'small' }, '发送哪些：'), chk('恐慌日', 'panic'), chk('ETF 规则信号', 'etf'), chk('需要处理的持仓', 'positions')),
-        h('details', { class: 'mt' }, h('summary', {}, 'SMTP 服务器（常见邮箱会自动填好，一般不用改）'),
+        h('details', { class: 'mt-s' }, h('summary', {}, 'SMTP 服务器（常见邮箱会自动填好，一般不用改）'),
           h('div', { class: 'row wrap mt-s', style: 'gap:8px' }, host, port, sec)),
         h('div', { class: 'row wrap mt' },
           h('button', { class: 'btn primary', onclick: save }, '保存'),
           h('button', { class: 'btn', onclick: async e => {
+            e.target.disabled = true; e.target.textContent = '推送中…';
+            try { if (await save()) { const r = await post('/notify/test', { channel: 'webhook' }, { market: false, timeout: 30000 }); toast(r.message, r.ok ? 'ok' : 'bad'); } }
+            catch (err) { toast(err.message, 'bad'); }
+            e.target.disabled = false; e.target.textContent = '保存并测试 Webhook';
+          } }, '保存并测试 Webhook'),
+          h('button', { class: 'btn', onclick: async e => {
             e.target.disabled = true; e.target.textContent = '发送中…';
-            try { if (await save()) { const r = await post('/notify/test', {}, { market: false, timeout: 60000 }); toast(r.message, r.ok ? 'ok' : 'bad'); } }
+            try { if (await save()) { const r = await post('/notify/test', { channel: 'email' }, { market: false, timeout: 60000 }); toast(r.message, r.ok ? 'ok' : 'bad'); } }
             catch (err) { toast(err.message, 'bad'); }
             e.target.disabled = false; e.target.textContent = '保存并发送测试邮件';
           } }, '保存并发送测试邮件')),
-        h('p', { class: 'hint mt-s' }, '授权码不是邮箱的登录密码，要在邮箱网页的设置里单独生成（QQ / 163 的「授权码」、Gmail 的「应用专用密码」）。它只保存在本机的 data/user_config.yaml，不会出现在备份和页面里。'
-          + '邮件里只有提醒内容，不含你的资金数字。关闭开关或清空授权码，就不会再发。'));
+        h('p', { class: 'hint mt-s' }, '授权码和 Webhook 地址只保存在本机 data/user_config.yaml，不会出现在备份和页面接口里。消息不含你的资金数字。'));
     }
 
     secAbout.id = 'about';

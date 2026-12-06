@@ -1,7 +1,7 @@
 // 低风险组合（选股页「低风险组合」标签 + 回测页「低风险组合」回测共用）：今天的名单、调仓操作、回测证据。
 // 数据全部来自 /api/factor/plan 与 /api/backtest（kind=factor），前端不做计算。
 import { get } from './api.js';
-import { h, clear, fmtPrice, fmtPct, fmtNum, fmtMoney, dirClass, code, shortDate, evBadge } from './util.js';
+import { h, clear, fmtPrice, fmtPct, fmtNum, fmtMoney, dirClass, code, shortDate, evBadge, copyText, toast } from './util.js';
 import { lineChart, themeColors } from './chart.js';
 import { openTradeForm } from './portfolio.js';
 
@@ -42,6 +42,21 @@ export function factorTab(fp, opts = {}) {
   // ② 操作清单（建仓 / 调仓日）
   if (fp.mode !== 'hold') {
     const sells = fp.holdings.filter(x => !x.in_target), buys = fp.targets.filter(x => !x.held);
+    const sellAmt = sells.reduce((s, x) => s + (x.value || 0), 0);
+    const buyAmt = buys.reduce((s, x) => s + (x.amount || 0), 0);
+    const netAmt = buyAmt - sellAmt;
+    const copyPlan = () => {
+      const lines = [`【低风险组合 ${fp.mode === 'start' ? '建仓' : '调仓'}清单 · ${shortDate(fp.as_of)} 收盘】`];
+      if (sells.length) { lines.push('先卖（全部卖出）：'); sells.forEach(x => lines.push(`  卖 ${x.name}(${code(x.symbol)}) ${x.qty}股 现价${fmtPrice(x.close)} 约${money(x.value)}`)); }
+      if (buys.length) { lines.push('后买（次日开盘市价）：'); buys.forEach(x => lines.push(`  买 ${x.name}(${code(x.symbol)}) ${x.shares ? x.shares + '股' : '按每份资金'} 参考${fmtPrice(x.close)}${x.amount ? ' 约' + money(x.amount) : ''}`)); }
+      copyText(lines.join('\n')).then(() => toast('已复制调仓清单', 'ok')).catch(() => toast('复制失败', 'bad'));
+    };
+    const diffBar = (sells.length || buys.length) ? h('div', { class: 'fp-diff-bar' },
+      sells.length ? h('span', {}, '预计卖出回笼 ', h('b', { class: 'num' }, money(sellAmt))) : null,
+      buys.length ? h('span', {}, '预计买入占用 ', h('b', { class: 'num' }, money(buyAmt))) : null,
+      (sells.length && buys.length) ? h('span', {}, netAmt >= 0 ? '净需补足 ' : '预计结余 ', h('b', { class: 'num' }, money(Math.abs(netAmt)))) : null,
+      h('span', { class: 'grow' }),
+      h('button', { class: 'btn sm', onclick: copyPlan }, '复制调仓清单')) : null;
     const how = h('div', { class: 'alert info small mt-s' },
       h('b', {}, '怎么买卖：'), '明天开盘直接按市价买卖（集合竞价挂单，或开盘后马上挂单）。',
       h('br'), '· 开盘就涨停、买不进：这只本期放弃，不追，等下次调仓。',
@@ -49,6 +64,7 @@ export function factorTab(fp, opts = {}) {
       h('br'), '· 不设止损、不设止盈；分红送股不用管。买卖完点「成交了 / 卖出了」记一笔，类型自动标成「低风险组合」。');
     box.append(h('div', { class: 'card mt' },
       h('div', { class: 'card-title' }, h('h3', {}, fp.mode === 'start' ? '建仓：明天开盘买入' : '调仓：明天开盘'), h('span', { class: 'hint' }, `名单来自 ${shortDate(fp.as_of)} 收盘`)),
+      diffBar,
       sells.length ? h('div', {}, h('div', { class: 'small muted mb-s' }, `卖出 ${sells.length} 只（整只卖完）`),
         ...sells.map(x => opRow(x, 'sell', opts))) : null,
       buys.length ? h('div', { class: sells.length ? 'mt-s' : '' }, h('div', { class: 'small muted mb-s' }, `买入 ${buys.length} 只`),
@@ -85,7 +101,7 @@ export function factorTab(fp, opts = {}) {
   box.append(h('details', { class: 'card mt fp-rules' }, h('summary', {}, h('b', {}, '这个组合是怎么回事？（规则与风险，第一次用请看）')),
     h('ul', { class: 'small', style: 'margin:8px 0 0;padding-left:18px;line-height:1.7' },
       h('li', {}, `每 ${P.rebalance_days} 个交易日（约一个月）调仓一次：收盘后出名单，第二天开盘买卖。日历从 2018-01-02 起算，所有人、实盘和回测用同一套日期。`),
-      h('li', {}, `只在交易池里选（成交额够、不是 ST、没停牌、上市够久），等金额买 ${P.n} 只。`),
+      h('li', {}, `只在交易池里选（成交额够、不是 ST、没停牌、上市够久），等金额买 ${P.n} 只${P.max_per_industry ? `，单一行业最多选 ${P.max_per_industry} 只（分散行业暴露，避免券商 / 建筑扎堆）` : ''}。`),
       h('li', {}, `已经持有的，只要还在前 ${Math.round(P.n * P.buffer)} 名就继续拿着，不为了一两名的变化来回换——平均一只拿半年左右，一年买卖的金额约为本金的 4 倍，3 万资金的手续费约每年 0.7%。`),
       h('li', {}, '不设止损、不设止盈：它赚的是「一篮子冷门稳健股长期跑赢市场」的钱，单只股票的涨跌不重要。止损反而会在恐慌时把便宜货卖掉。'),
       h('li', {}, h('b', {}, '要接受的代价：'), '回测最大回撤约 -22%，而且不是出现在股灾里，而是 2020~2021 年热门股大牛市时——冷门股阴跌了一年多。牛市、小盘股和题材股大涨的年份会明显跑输（2020 年跑输沪深300 三十多个百分点，2025 年十几个百分点），可能连续一两年不如指数。它的好处在长期：熊市少亏、震荡市稳定赚。'),

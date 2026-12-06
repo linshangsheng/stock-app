@@ -525,3 +525,17 @@ def test_schema_work_runs_once_per_database_not_on_every_request(main, admin, mo
 def test_error_for_the_admin_names_what_was_refused(main, admin):
     assert "有效期" in admin.put("/api/accounts/1", json={"expires_at": _day(5)}).json()["detail"]
     assert "暂停或删除" in admin.delete("/api/accounts/1").json()["detail"]
+
+
+def test_logout_cookie_deletion_matches_the_login_cookie_attributes(main):
+    """退出时删 Cookie 的 Set-Cookie 要和登录时一致（HttpOnly / Secure / SameSite / Path），否则 Safari 等严格的浏览器会留着旧 Cookie，退出看起来没反应。"""
+    c = device(main, ("9.9.9.9", 1))
+    r = c.post("/api/auth/login", json={"username": "root", "password": "123456"}, headers={"X-Forwarded-Proto": "https"})
+    login_cookie = r.headers["set-cookie"]
+    assert "Secure" in login_cookie and "HttpOnly" in login_cookie
+    out = c.post("/api/auth/logout", headers={"X-Forwarded-Proto": "https"}).headers["set-cookie"]
+    assert out.startswith("sa_session=") and "Max-Age=0" in out
+    for attr in ("Secure", "HttpOnly", "Path=/", "SameSite=lax"):
+        assert attr in out, (attr, out)
+    plain = c.post("/api/auth/logout").headers["set-cookie"]                    # 没走 HTTPS（本机直接打开）：不带 Secure（带了浏览器会拒绝）
+    assert "Secure" not in plain and "HttpOnly" in plain

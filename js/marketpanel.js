@@ -117,6 +117,17 @@ export function valuationBlock(d, { compact = false, standalone = false } = {}) 
     h('div', { class: 'tiny faint mt-s' }, `数据：蛋卷基金指数估值（第三方）${d.valuation?.refreshed_at ? '，' + d.valuation.refreshed_at.replace('T', ' ').slice(5, 16) + ' 更新' : ''}${d.valuation?.stale ? '（已超过半天没更新，后台正在刷新）' : ''}`));
 }
 
+/** 迷你触发距离进度条：越接近触发位越满；距触发 ≤ 2% 用警示色提醒。 */
+function distBar(dist, holding) {
+  if (dist == null || Number.isNaN(dist)) return null;
+  const gap = Math.abs(dist);
+  const pct = Math.max(8, Math.min(100, Math.round((1 - Math.min(gap, 0.15) / 0.15) * 100)));
+  const cls = holding ? (gap <= 0.02 ? 'near' : 'hold') : (gap <= 0.025 ? 'near' : '');
+  return h('div', { class: 'dist-bar ' + cls, title: holding ? `距离场线还有 ${(gap * 100).toFixed(1)}%` : `距买入线还需 ${(gap * 100).toFixed(1)}%` },
+    h('span', { class: 'track' }, h('i', { style: `width:${pct}%` })),
+    h('span', { class: 'tiny muted num' }, fmtPct(dist, 1)));
+}
+
 /** 选股页顶部摘要：温度 + 每个宽基的规则仓位与下一步价位。 */
 export function marketBrief(d) {
   if (!d || d.status !== 'ok') {
@@ -127,14 +138,16 @@ export function marketBrief(d) {
     const next = i.trend.holding ? `跌破 ${fmtNum(i.trend.exit_level, 0)} 卖` : (i.trend.rank_ok === false ? `进前 ${i.trend.top_k} 且站上 ${fmtNum(i.trend.buy_level, 0)}` : `站上 ${fmtNum(i.trend.buy_level, 0)} 买`);
     const dist = i.trend.holding ? i.trend.dist_exit : i.trend.dist_buy;
     const sub = h('tr', { class: 'tmr', hidden: true }, h('td', { colspan: 5 }, tomorrowTable(i)));
+    const momTip = i.trend.mom_mode === 'slope_r2' ? '趋势质量(斜率×R²)' : i.trend.mom_mode === 'risk_adj' ? '风险调整动量' : '涨幅';
+    const keepNote = i.trend.keep_k && i.trend.keep_k > i.trend.top_k ? `，已持有掉出前 ${i.trend.keep_k} 才卖` : '';
     return [h('tr', { style: 'cursor:pointer', title: '点开看明天的情景（高开 / 低开 / 收盘到多少会触发买卖）', onclick: () => { sub.hidden = !sub.hidden; } },
       h('td', {}, h('span', { class: 'muted' }, '▸ '), h('b', {}, i.name),
-        i.trend.rank ? h('span', { class: 'rank-badge' + (i.trend.rank_ok ? ' ok' : ''), title: `近 20 日强弱第 ${i.trend.rank} 名；趋势仓只做前 ${i.trend.top_k} 名` }, '#' + i.trend.rank) : null,
+        i.trend.rank ? h('span', { class: 'rank-badge' + (i.trend.rank_ok ? ' ok' : ''), title: `近 20 日${momTip}第 ${i.trend.rank} 名；进前 ${i.trend.top_k} 可买${keepNote}` }, '#' + i.trend.rank) : null,
         h('div', { class: 'tiny faint' }, (i.etf || '').split(' ')[0])),
       h('td', { class: 'num r ' + dirClass(i.chg_1d) }, fmtPct(i.chg_1d, 1)),
       h('td', { class: 'r' }, h('span', { class: 'badge ' + (i.position >= 1 ? 'ok' : i.position > 0 ? 'accent' : '') }, fmtPct(i.position, 0, false)),
         i.hold_amount != null ? h('div', { class: 'tiny muted num' }, money(i.hold_amount)) : null),
-      h('td', { class: 'small', dataset: { label: '趋势仓下一步' } }, next, h('span', { class: 'tiny muted num' }, ` (${fmtPct(dist, 1)})`)),
+      h('td', { class: 'small', dataset: { label: '趋势仓下一步' } }, h('div', {}, next), distBar(dist, i.trend.holding)),
       h('td', { class: 'small' + (i.next_open?.actions?.length ? '' : ' muted'), dataset: { label: '明天开盘' } }, i.next_open?.actions?.length ? i.next_open.actions.join('；') : '不操作')), sub];
   });
   const al = d.allocation;
@@ -195,19 +208,21 @@ export function marketFull(d) {
 
   // ② 宽基指数 / ETF：规则仓位、买入位、止损位
   const tw = rule.trend, ww = rule.washout;
+  const momName = tw.mom_mode === 'slope_r2' ? '趋势质量（回归斜率×R²）' : tw.mom_mode === 'risk_adj' ? '风险调整动量' : '涨幅';
+  const keepK = Math.max(tw.top_k || 0, tw.rank_buffer || 0);
   out.append(h('div', { class: 'card mt' },
     h('div', { class: 'card-title' }, h('h3', {}, '宽基指数 / ETF：规则买入位与止损位'), h('span', { class: 'hint' }, '点位为指数点位；ETF 价格按百分比换算')),
-    h('div', { class: 'alert mt-s small' },
-      h('b', {}, '规则怎么用：'), `每个指数分两半仓位。`,
-      h('br'), `① 趋势仓（${fmtPct(tw.weight, 0, false)}）：收盘站上 MA${tw.ma}×${(1 + tw.band).toFixed(2)} 第二天开盘买；收盘跌破 MA${tw.ma}×${(1 - tw.band).toFixed(2)} 第二天开盘卖。`,
-      tw.top_k ? h('span', {}, `（并且只做近 ${tw.mom_days || 20} 日涨幅排前 ${tw.top_k} 的指数，掉出前 ${tw.top_k} 也卖——轮动让回撤更小）`) : null,
-      h('br'), `② 抄底仓（${fmtPct(ww.weight, 0, false)}）：全A站上 20 日线比例跌破 ${pct0(ww.enter_below)}（恐慌）第二天开盘买；收盘跌破「信号日收盘 − ${ww.stop_atr_k}×ATR${ww.atr_n}」止损；比例回到 ${pct0(ww.exit_above)} 以上止盈，最多持有 ${ww.max_hold_days} 个交易日。`,
-      h('br'), `③ 短期止盈：趋势仓的离场位（MA${tw.ma}×${(1 - tw.band).toFixed(2)}）会随均线上移，本身就是移动止盈；抄底仓表格里给出 +5% / +10% 的「参考止盈位」——回测中给抄底仓加固定止盈反而少赚（恐慌后的反弹常走得更远），所以规则不采用，想落袋为安时再参考。`,
-      h('br'), h('b', {}, '④ 高开 / 低开怎么办：'), '指数规则所有判断都在收盘时做（站上 / 跌破均线、宽度、止损都看收盘价）。所以：今天收盘出了买入 / 卖出信号，明天就在开盘时买 / 卖，不论高开还是低开（回测就是按次日开盘价执行的）；没有信号，明天不论怎么开盘都不用操作；盘中跌破止损价也先不卖，等收盘确认，收盘仍在止损价下方才在下一个交易日开盘卖。宽基指数开盘跳空通常很小（近两年中位数约 0.2%~0.4%）。',
-      h('br'), h('span', { class: 'muted' }, '规则仓位是「计划投入这个指数的资金」的比例，不是总资产比例。规则输出，不构成投资建议。'),
-      d.allocation ? h('div', { class: 'mt-s' }, h('b', {}, '按你的资金：'), `宽基 ETF 一共 ${money(d.allocation.etf_amount)}，每个指数 ${money(d.allocation.per_index)}（趋势仓 ${money(d.allocation.trend_amount)}、抄底仓 ${money(d.allocation.washout_amount)}）；`,
-        d.allocation.factor_amount ? `低风险组合 ${money(d.allocation.factor_amount)}（${d.allocation.factor_n} 只，见「选股 → 低风险组合」）；` : '',
-        d.allocation.stock_amount ? `个股波段 ${money(d.allocation.stock_amount)}，最多同时 ${d.allocation.stock_max_positions} 只。` : '个股波段默认不分钱（只观察）。') : null),
+    d.allocation ? h('div', { class: 'small muted' }, h('b', { style: 'color:var(--text)' }, '资金分配：'), `宽基 ETF 共 ${money(d.allocation.etf_amount)}（每个指数 ${money(d.allocation.per_index)}：趋势仓 ${money(d.allocation.trend_amount)} + 抄底仓 ${money(d.allocation.washout_amount)}）`,
+      d.allocation.factor_amount ? ` · 低风险组合 ${money(d.allocation.factor_amount)}（${d.allocation.factor_n} 只）` : '',
+      d.allocation.stock_amount ? ` · 个股波段 ${money(d.allocation.stock_amount)}` : ' · 个股波段只观察') : null,
+    h('details', { class: 'rule-fold mt-s' },
+      h('summary', {}, `规则说明：趋势仓 ${fmtPct(tw.weight, 0, false)}（MA${tw.ma}±${(tw.band * 100).toFixed(0)}%${tw.top_k ? ` · 进前${tw.top_k}/出前${keepK}` : ''}）+ 抄底仓 ${fmtPct(ww.weight, 0, false)}（宽度 < ${pct0(ww.enter_below)}）· 点开看细则与跳空处理`),
+      h('div', { class: 'small mt-s', style: 'line-height:1.7' },
+        `① 趋势仓（${fmtPct(tw.weight, 0, false)}）：收盘站上 MA${tw.ma}×${(1 + tw.band).toFixed(2)} 第二天开盘买；收盘跌破 MA${tw.ma}×${(1 - tw.band).toFixed(2)} 第二天开盘卖。`,
+        tw.top_k ? h('span', {}, `（按近 ${tw.mom_days || 20} 日${momName}排序，排前 ${tw.top_k} 才开仓，掉出前 ${keepK} 才卖出——减少临界换手并压低回撤）`) : null,
+        h('br'), `② 抄底仓（${fmtPct(ww.weight, 0, false)}）：全A站上 20 日线比例跌破 ${pct0(ww.enter_below)}（恐慌）第二天开盘买；收盘跌破「信号日收盘 − ${ww.stop_atr_k}×ATR${ww.atr_n}」止损；比例回到 ${pct0(ww.exit_above)} 以上止盈，最多持有 ${ww.max_hold_days} 个交易日。`,
+        h('br'), `③ 短期止盈：趋势仓离场位随均线上移即移动止盈；抄底仓表格提供 +5% / +10% 参考止盈位（回测中固定止盈反而少赚，不进规则）。`,
+        h('br'), h('b', {}, '④ 高开 / 低开怎么办：'), '指数规则所有判断都在收盘时做；今天收盘出信号，明天开盘按市价执行，不论高开低开；盘中跌破止损位先不卖，等收盘确认。规则输出，不构成投资建议。')),
     d.portfolio?.oos ? h('div', { class: 'alert ok mt-s small' }, h('b', {}, `${d.portfolio.n} 个宽基等分资金的组合（规则要整体看）：`),
       `样本外 ${d.portfolio.oos.rule.from} ~ ${d.portfolio.oos.rule.to}：规则 年化 ${fmtPct(d.portfolio.oos.rule.cagr, 1)}、最大回撤 ${fmtPct(d.portfolio.oos.rule.mdd, 1)}、Sharpe ${d.portfolio.oos.rule.sharpe}；`,
       `一直持有 ${fmtPct(d.portfolio.oos.hold.cagr, 1)}、${fmtPct(d.portfolio.oos.hold.mdd, 1)}、${d.portfolio.oos.hold.sharpe}。单个指数的成绩受轮动影响，参考意义有限。`) : null,
@@ -286,8 +301,8 @@ function indexRow(i) {
           (wo.ref_take_profit || []).length ? `；参考止盈 ${wo.ref_take_profit.map(x => `+${Math.round(x.pct * 100)}% ≈ ${fmtNum(x.price, 0)}`).join(' / ')}` : '')),
     h('td', { class: 'small' }, h('b', {}, i.next_open?.actions?.length ? i.next_open.actions.join('；') : '不操作'),
       i.next_open?.gap_median != null ? h('div', { class: 'tiny muted' }, `近两年开盘跳空中位数 ${fmtPct(i.next_open.gap_median, 2, false)}，超过 1% 的日子 ${fmtPct(i.next_open.gap_gt1, 0, false)}`) : null),
-    h('td', { class: 'small num' }, s?.rule?.cagr != null
-      ? h('span', {}, `年化 ${fmtPct(s.rule.cagr, 1)} / 回撤 ${fmtPct(s.rule.mdd, 0)}`, h('div', { class: 'tiny muted' }, `持有 ${fmtPct(s.hold.cagr, 1)} / ${fmtPct(s.hold.mdd, 0)}`)) : '—'));
+    h('td', { class: 'small num r oos-cell' }, s?.rule?.cagr != null
+      ? h('span', {}, h('div', {}, `年化 ${fmtPct(s.rule.cagr, 1)} · 回撤 ${fmtPct(s.rule.mdd, 0)}`), h('div', { class: 'tiny muted' }, `持有 ${fmtPct(s.hold.cagr, 1)} · ${fmtPct(s.hold.mdd, 0)}`)) : '—'));
 }
 
 function indexDetail(i, charts) {

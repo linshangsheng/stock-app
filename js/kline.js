@@ -174,7 +174,7 @@ export const klineView = {
       const drawBar = h('div', { class: 'chart-tools' });
       const legendHost = h('div', { class: 'pane-body', style: 'padding-top:10px;padding-bottom:0' });
       pane.replaceChildren(mobileTop(), head, tools, drawBar, box, legendHost,
-        h('div', { class: 'pane-body', style: 'padding-top:6px' }, h('p', { class: 'hint' }, '画线是临时的：只在软件开着的时候保留，刷新页面或重启后会消失。线两端的数字就是那个点的价格（纵坐标的值）。')));
+        h('div', { class: 'pane-body', style: 'padding-top:6px' }, h('p', { class: 'hint' }, '画线支持线段、水平支撑/阻力位和区间测距尺（自动算涨跌幅与振幅）；默认临时保留，勾选「记住画线」可持久化在本机。点击图表左上角均线名称可显隐对应均线。')));
       const sc = new StockChart(mainEl, subEl);
       sc.subKind = kind0; sc.build(); sc.setData(k);
       const dr = createDrawing({ mainEl, chart: () => sc.main, series: () => sc.candle, dates: bars.map(b => b.time), bars: bars.map(b => [b.open, b.high, b.low, b.close]), key: `${mk}|${symbol}|${S.period}` });

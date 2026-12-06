@@ -147,15 +147,15 @@ export const screener = {
       const day = run?.valid_until ? shortDate(run.valid_until) : '下一交易日';
       const acts = hkActs(S.hk);
       const buys = (d.candidates || []).filter(c => c.fit !== false && run?.official && !run?.is_stale);
-      const line = (icon, title, body, onclick) => h('div', { class: 'act-line' + (onclick ? ' link' : ''), onclick },
+      const line = (icon, title, body, onclick, tone = 'idle') => h('div', { class: `act-line act-${tone}` + (onclick ? ' link' : ''), onclick },
         h('span', { class: 'act-ico' }, icon), h('div', {}, h('div', { class: 'act-t' }, title), h('div', { class: 'act-b' }, body)));
       return h('div', { class: 'act-card' },
         h('div', { class: 'row between' }, h('b', {}, `明天（${day}）要做什么`), run?.regime?.state ? h('span', { class: 'pill-state ' + run.regime.state }, '大盘 ' + (REGIME[run.regime.state]?.[0] || '')) : null),
-        S.hk ? line('🏷️', '指数估值：分批建仓', acts.length ? acts.join('；') + ' —— 每批之间隔两周以上，不要一次买完' : '三个指数都没有进入分批建仓区，不用做任何事') : null,
+        S.hk ? line('🏷️', '指数估值：分批建仓', acts.length ? acts.join('；') + ' —— 每批之间隔两周以上，不要一次买完' : '三个指数都没有进入分批建仓区，不用做任何事', null, acts.length ? 'warn' : 'idle') : null,
         line('📈', '个股观察（港股没做过回测，只观察）', buys.length
           ? buys.map(c => `${c.name}（止损 ${fmtPrice(c.stop_price)}${c.op?.planned_shares ? '，约 ' + c.op.planned_shares + ' 股' : ''}）`).join('；') + ' —— 点这里看明天怎么买'
           : (run?.is_stale ? '这份清单已过期，等今天收盘后的新清单' : '今天没有符合条件的股票'),
-          buys.length ? () => { S.sel = buys[0].symbol; showDetail(ctx, buys[0].symbol); } : null),
+          buys.length ? () => { S.sel = buys[0].symbol; showDetail(ctx, buys[0].symbol); } : null, buys.length ? 'hot' : 'idle'),
         d.account?.equity ? null : h('div', { class: 'tiny', style: 'margin-top:6px;color:var(--warn)' }, '还没填账户资金：在下方清单上方填一次，就能算出具体股数'));
     }
 
@@ -169,9 +169,9 @@ export const screener = {
       const must = S.health?.summary?.levels?.must ?? 0, watch = S.health?.summary?.levels?.watch ?? 0;
       const fl = factorLine(S.fp), al = S.fp?.allocation;
       const swing0 = al && al.swing === 0;
-      const line = (icon, title, body, onclick) => {
+      const line = (icon, title, body, onclick, tone = 'idle') => {
         const [main, ...rest] = typeof body === 'string' ? body.split(' —— ') : [body];
-        return h('div', { class: 'act-line' + (onclick ? ' link' : ''), onclick },
+        return h('div', { class: `act-line act-${tone}` + (onclick ? ' link' : ''), onclick },
           h('span', { class: 'act-ico' }, icon), h('div', {}, h('div', { class: 'act-t' }, title),
             h('div', { class: 'act-b' }, main, rest.length ? h('span', { class: 'act-s' }, h('span', { class: 'act-dash' }, ' —— '), rest.join(' —— ')) : null)));
       };
@@ -179,13 +179,13 @@ export const screener = {
         h('div', { class: 'row between' }, h('b', {}, `明天（${day}）要做什么`), mv?.status === 'ok' ? h('span', { class: 'zone-pill z' + mv.thermometer.zone }, `温度 ${mv.thermometer.zone_name} ${fmtPct(mv.thermometer.b20, 0, false)}`) : null),
         mv?.portfolio?.health?.status === '警告' ? h('div', { class: 'alert bad small mt-s' }, '⚠ ETF 规则：', mv.portfolio.health.text) : null,
         line('📊', '宽基 ETF', etfActs == null ? '市场温度计算中…' : etfActs.length ? etfActs.join('；') + ' —— 开盘按市价成交，高开低开都一样' : '5 个指数都没有买卖信号，不操作',
-          () => { location.hash = '#/market'; }),
-        valsActs.length ? line('🏷️', '指数估值：分批建仓', valsActs.join('；') + ' —— 每批之间隔两周以上，不要一次买完；详情在右侧「市场概览」', () => { location.hash = '#/market'; }) : null,
-        state.market === 'CN' ? line('🧺', '低风险组合' + (al?.sleeve ? `（${fmtMoney(al.sleeve)}，${S.fp.params.n} 只）` : ''), fl.body, () => { S.tab = 'factor'; render(); if (!ctx.currentSymbol) showRight(); }) : null,
+          () => { location.hash = '#/market'; }, etfActs?.length ? 'hot' : 'idle'),
+        valsActs.length ? line('🏷️', '指数估值：分批建仓', valsActs.join('；') + ' —— 每批之间隔两周以上，不要一次买完；详情在右侧「市场概览」', () => { location.hash = '#/market'; }, 'warn') : null,
+        state.market === 'CN' ? line('🧺', '低风险组合' + (al?.sleeve ? `（${fmtMoney(al.sleeve)}，${S.fp.params.n} 只）` : ''), fl.body, () => { S.tab = 'factor'; render(); if (!ctx.currentSymbol) showRight(); }, fl.urgent ? 'hot' : 'idle') : null,
         line('📈', swing0 ? '个股波段（默认不分钱，只观察）' : '个股波段', buys.length ? buys.map(c => `${c.name}${swing0 ? '' : ' 开盘买' + (c.op?.planned_shares ? ' ' + c.op.planned_shares + ' 股' : '')}（止损 ${fmtPrice(c.stop_price)}）`).join('；') + (swing0 ? ' —— 想练手再看，点这里' : ' —— 点这里看高开 / 低开各买多少')
           : (run?.is_stale ? '这份清单已过期，等今天收盘后的新清单' : '今天没有符合条件的股票'),
-          buys.length ? () => { S.sel = buys[0].symbol; showDetail(ctx, buys[0].symbol); } : null),
-        line('💼', '持仓', must ? `${must} 只需要处理（止损 / 止盈 / 上移止损）${watch ? `，另有 ${watch} 只关注` : ''} —— 点这里看` : watch ? `没有必须处理的，${watch} 只需要关注 —— 点这里看` : '没有需要处理的持仓', () => { location.hash = '#/portfolio'; }),
+          buys.length ? () => { S.sel = buys[0].symbol; showDetail(ctx, buys[0].symbol); } : null, (buys.length && !swing0) ? 'hot' : 'idle'),
+        line('💼', '持仓', must ? `${must} 只需要处理（止损 / 止盈 / 上移止损）${watch ? `，另有 ${watch} 只关注` : ''} —— 点这里看` : watch ? `没有必须处理的，${watch} 只需要关注 —— 点这里看` : '没有需要处理的持仓', () => { location.hash = '#/portfolio'; }, must ? 'warn' : watch ? 'hot' : 'idle'),
         d.account?.equity ? null : h('div', { class: 'tiny', style: 'margin-top:6px;color:var(--warn)' }, '还没填账户资金：在下方清单上方填一次，就能算出具体股数'));
     }
 

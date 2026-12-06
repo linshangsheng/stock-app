@@ -75,6 +75,9 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --d
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
 sudo apt update && sudo apt install -y caddy
 sudo cp deploy/Caddyfile /etc/caddy/Caddyfile      # 先把里面的「你的域名」换成真实域名
+
+> **公网 IP 会变**：用 sslip.io 的域名（`47-76-25-88.sslip.io` 是用 IP 拼出来的）时，阿里云 ECS「停机再启动」后如果没绑弹性公网 IP（EIP），公网 IP 会换，网站就打不开（装成 App 的手机会一直显示旧的缓存页面、点「退出登录」也没有用）。
+> 换 IP 后在服务器上运行 `sudo bash deploy/update-sslip-domain.sh`：自动改 Caddyfile 并重新加载，十几秒后用新地址打开。想一劳永逸：控制台绑一个 EIP，或者用自己的域名。
 sudo systemctl reload caddy
 ```
 

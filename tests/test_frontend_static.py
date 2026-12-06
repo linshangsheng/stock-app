@@ -128,3 +128,10 @@ def test_app_is_installable_and_the_install_hooks_are_in_place():
     assert "beforeinstallprompt" in inst and "appinstalled" in inst and "export function detectState" in inst
     assert "import './install.js'" in (ROOT / "js" / "app.js").read_text(encoding="utf-8")
     assert "installCard" in (ROOT / "js" / "account.js").read_text(encoding="utf-8")
+
+
+def test_logout_that_cannot_reach_the_server_is_remembered_and_retried():
+    """连不上服务器时点「退出登录」：记下来，下次连上先补一次；连不上时停在登录页，不能还显示成登录着（以前点了没反应、刷新后又是缓存里上一个人的数据）。"""
+    auth = (ROOT / "js" / "auth.js").read_text(encoding="utf-8")
+    assert "pendingLogout" in auth and "if (!done) pending.set(true)" in auth
+    assert "if (pending.get())" in auth and "pending.set(false)" in auth

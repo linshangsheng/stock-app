@@ -1,12 +1,12 @@
 // 回测与验证（4.5.6，现在是「行情」页里的一个标签）：策略回测 / 低风险组合 / 单因子检验 / 形态事件研究 / 漏斗消融 / 参数网格。前端不做任何计算，只展示 POST /api/backtest 的结果。
 // 每次结果显示 run_id、配置快照哈希与「试验次数」（6.6），避免只看最好看的一次。
-import { get, runBacktest, state } from './api.js';
+import { get, post, runBacktest, state } from './api.js';
 import { h, clear, fmtPct, fmtNum, fmtSigned, fmtMoney, dirClass, code, toast } from './util.js';
 import { lineChart, themeColors } from './chart.js';
 import { factorEvidence } from './factor.js';
 import { scoreboardPanel } from './scoreboard.js';
 
-const KINDS = [['strategy', '策略回测'], ['factor', '低风险组合'], ['single_factor', '单因子检验'], ['event_study', '形态事件研究'], ['ablation', '漏斗消融'], ['compare', '方案对比'], ['walk_forward', 'Walk-forward'], ['param_grid', '参数网格']];
+const KINDS = [['blend', '组合配置'], ['strategy', '策略回测'], ['factor', '低风险组合'], ['single_factor', '单因子检验'], ['event_study', '形态事件研究'], ['ablation', '漏斗消融'], ['compare', '方案对比'], ['walk_forward', 'Walk-forward'], ['param_grid', '参数网格']];
 const SETUP_LABEL = { breakout: '突破', pullback: '回踩', vcp: '波动收缩突破', oversold: '强势超跌' };
 const GRID_PRESETS = { breakout: [['vol_ratio_min', [1.2, 1.5, 1.8, 2.2]], ['close_pos_min', [0.6, 0.7, 0.8]], ['n', [20, 50, 252]]],
   pullback: [['rps60_min', [70, 80, 90]], ['vol_ratio_max', [0.6, 0.8, 1.0]], ['depth_atr_min', [-1, -0.5, 0]]],
@@ -22,7 +22,8 @@ export function backtestPanel(sub = 'hist') {
     const el = h('div', { class: 'bt-panel' }); killCharts();
     const S = { kind: 'strategy', start: '', end: '', oos: '', entry_mode: 'next_open', slip: 0.1, cost_mult: 1, max_pos: 8, risk: 0.5,
       setups: { vcp: true, breakout: false, pullback: false, oversold: false }, f: { regime_gate: true, risk_exclusion: true, industry_score: true, rps_score: true },
-      fp_n: 10, fp_days: 20, fp_score: 'lowrisk', fp_equity: 30000, fp_buffer: 2, fp_oos: '2023-01-01',
+      fp_n: 10, fp_days: 20, fp_score: 'lowrisk', fp_equity: 30000, fp_buffer: 2, fp_max_ind: 2, fp_oos: '2023-01-01',
+      bl_etf: 70, bl_factor: 30, bl_us: 0, bl_cash: 0, bl_rb: 'monthly', bl_oos: '2023-01-01',
       n_random: 200, grid_setup: 'vcp', grid_idx: 0, trail: 'atr', stop_k: 2, hold: 20, stop_mode: 'atr', tp_pct: 10, partial_r: 0, sizing: 'risk', wf_setup: 'vcp', wf_train: 3, wf_test: 6 };
     const out = h('div', { id: 'bt-out' });
     const form = h('div', { class: 'card' });
@@ -32,6 +33,7 @@ export function backtestPanel(sub = 'hist') {
 
     function renderForm() {
       clear(form);
+      if (S.kind === 'blend') { blendForm(); return; }
       if (S.kind === 'factor') { factorForm(); return; }
       form.append(h('div', { class: 'tabs' }, KINDS.map(([k, l]) => h('button', { class: S.kind === k ? 'on' : '', onclick: () => { S.kind = k; renderForm(); } }, l))),
         h('div', { class: 'grid c4' },
@@ -59,6 +61,103 @@ export function backtestPanel(sub = 'hist') {
           h('span', { class: 'hint' }, '结果不是收益预测，是对历史规律的统计检验；参数请只用样本外结果确认。')));
     }
 
+    /** 组合配置沙盒：把宽基 ETF 规则 / 低风险组合 / 美股 200 日线 / 现金按比例合成，秒级看联合收益、回撤与相关性。 */
+    function blendForm() {
+      const sumEl = h('span', { class: 'badge accent num' });
+      const syncSum = () => {
+        const tot = (+S.bl_etf || 0) + (+S.bl_factor || 0) + (+S.bl_us || 0) + (+S.bl_cash || 0);
+        sumEl.textContent = `权重合计 ${tot}%（计算时自动归一化）`;
+      };
+      const slider = (k, label, tip) => {
+        const val = h('b', { class: 'num' }, S[k] + '%');
+        const inp = h('input', { type: 'range', min: 0, max: 100, step: 5, value: S[k], oninput: e => { S[k] = +e.target.value; val.textContent = S[k] + '%'; syncSum(); } });
+        return h('div', { class: 'blend-sl', title: tip },
+          h('div', { class: 'row between' }, h('span', { class: 'small' }, label), val), inp);
+      };
+      const preset = (name, e, f, u, c) => h('button', { class: 'btn sm', onclick: () => { S.bl_etf = e; S.bl_factor = f; S.bl_us = u; S.bl_cash = c; renderForm(); runBlend(); } }, name);
+      syncSum();
+      form.append(h('div', { class: 'tabs' }, KINDS.map(([k, l]) => h('button', { class: S.kind === k ? 'on' : '', onclick: () => { S.kind = k; renderForm(); } }, l))),
+        h('div', { class: 'row between wrap mb', style: 'gap:8px' },
+          h('div', { class: 'row wrap', style: 'gap:6px' }, h('span', { class: 'small muted' }, '快捷方案：'),
+            preset('70/30 默认稳健', 70, 30, 0, 0), preset('50/30/20 跨市场', 50, 30, 20, 0), preset('50/50 均衡', 50, 50, 0, 0), preset('60/20/20 防守', 60, 20, 0, 20)),
+          sumEl),
+        h('div', { class: 'blend-sliders' },
+          slider('bl_etf', '宽基 ETF 规则（5 宽基趋势 + 抄底）', '与行情页宽基 ETF 规则完全同口径'),
+          slider('bl_factor', '低风险组合（低换手 + 低波动）', '取自全市场缓存回测曲线'),
+          slider('bl_us', '美股 200 日线（标普500 + 纳指100）', '基于本地缓存或美股库，不含汇率波动'),
+          slider('bl_cash', '现金 / 货币基金（年化 1.5%）', '低风险缓冲仓')),
+        h('div', { class: 'grid c4 mt' },
+          h('label', { class: 'f' }, '再平衡周期', h('select', { onchange: e => { S.bl_rb = e.target.value; } },
+            [['monthly', '每月（20 交易日）'], ['quarterly', '每季（60 交易日）'], ['none', '不再平衡（买入持有）']].map(([v, l]) => h('option', { value: v, selected: S.bl_rb === v ? true : null }, l)))),
+          h('label', { class: 'f' }, '样本外起点', h('input', { type: 'date', value: S.bl_oos, oninput: e => { S.bl_oos = e.target.value; } }))),
+        h('div', { class: 'row mt' }, h('button', { class: 'btn primary', id: 'bt-blend-run', onclick: runBlend }, '测算联合表现'),
+          h('span', { class: 'hint' }, '不修改系统配置，利用已有子策略曲线秒级测算多策略分散效果与相关性矩阵。')));
+    }
+
+    async function runBlend() {
+      const btn = document.getElementById('bt-blend-run');
+      if (btn) { btn.disabled = true; btn.textContent = '测算中…'; }
+      clear(out); killCharts();
+      out.append(h('div', { class: 'alert info' }, h('span', { class: 'spinner' }), ' 正在合成多策略曲线…'));
+      try {
+        const r = await post('/backtest/blend', {
+          weights: { etf: (+S.bl_etf || 0) / 100, factor: (+S.bl_factor || 0) / 100, us_ma200: (+S.bl_us || 0) / 100, cash: (+S.bl_cash || 0) / 100 },
+          rebalance: S.bl_rb, oos_start: S.bl_oos || '2023-01-01',
+        }, { timeout: 60000 });
+        clear(out);
+        renderBlend(r);
+      } catch (e) { clear(out); out.append(h('div', { class: 'alert bad' }, e.message)); }
+      if (btn) { btn.disabled = false; btn.textContent = '测算联合表现'; }
+    }
+
+    function renderBlend(r) {
+      if (r.error) { out.append(h('div', { class: 'alert bad' }, r.message || r.error)); return; }
+      if (r.warnings?.length) out.append(h('div', { class: 'alert warn small mb' }, r.warnings.join('；')));
+      const seg = m => (m && m.cagr != null ? [h('td', { class: 'num r ' + dirClass(m.cagr) }, fmtPct(m.cagr, 1)), h('td', { class: 'num r' }, fmtPct(m.mdd, 1)), h('td', { class: 'num r' }, m.sharpe ?? '—')] : [h('td', { class: 'r muted' }, '—'), h('td'), h('td')]);
+      const hasOos = r.rows.some(x => x.oos && x.oos.cagr != null);
+      const hasIs = r.rows.some(x => x.is && x.is.cagr != null);
+      out.append(h('div', { class: 'card' },
+        h('div', { class: 'card-title' }, h('h3', {}, '联合组合 vs 各子策略对比'), h('span', { class: 'hint' }, `${r.from} ~ ${r.to}`)),
+        h('div', { class: 'tbl-wrap' }, h('table', { class: 'mini fp-cmp' },
+          h('thead', {},
+            h('tr', {}, h('th', {}), h('th', { class: 'r' }, '权重'), h('th', { colspan: 3, class: 'r' }, '全程'),
+              hasIs ? h('th', { colspan: 3, class: 'r' }, '样本内') : null, hasOos ? h('th', { colspan: 3, class: 'r' }, `样本外（${(r.oos_start || '').slice(0, 4)}~）`) : null),
+            h('tr', {}, h('th', {}), h('th', {}), ...[1, hasIs, hasOos].filter(Boolean).flatMap(() => ['年化', '最大回撤', 'Sharpe'].map(t => h('th', { class: 'r' }, t))))),
+          h('tbody', {}, r.rows.map(x => h('tr', { class: x.main ? 'hl' : '' },
+            h('td', {}, x.main ? h('b', {}, x.name) : x.name),
+            h('td', { class: 'num r muted' }, x.weight != null ? fmtPct(x.weight, 0, false) : '对照'),
+            ...seg(x.all), ...(hasIs ? seg(x.is) : []), ...(hasOos ? seg(x.oos) : []))))))));
+      const c = themeColors();
+      const eq = h('div', {}), dd = h('div', {});
+      out.append(h('div', { class: 'card mt' }, h('h3', {}, '联合净值走势（起点 = 1）'), eq, h('h3', { style: 'margin-top:10px' }, '组合回撤'), dd));
+      charts.push(lineChart(eq, [
+        { name: '联合组合', color: c.accent, data: r.curve.map(p => ({ time: p.date, value: p.blend })) },
+        { name: '宽基一直持有', color: c.flat, data: r.curve.map(p => ({ time: p.date, value: p.bench })) },
+      ], { height: 240 }));
+      charts.push(lineChart(dd, [{ name: '回撤', color: '#e11d48', area: true, data: r.curve.map(p => ({ time: p.date, value: p.dd })) }], { height: 110, percent: true }));
+      const corrCard = r.corr?.length ? h('div', { class: 'card' }, h('h3', {}, '子策略日收益相关性矩阵'),
+        h('p', { class: 'hint mt-s' }, '相关性越接近 0 或为负，拼在一起时的回撤分散效果越显著。'),
+        h('div', { class: 'tbl-wrap mt-s' }, h('table', { class: 'mini' },
+          h('thead', {}, h('tr', {}, h('th', {}), ...r.corr_keys.map(k => h('th', { style: 'text-align:center' }, k.name)))),
+          h('tbody', {}, r.corr.map(row => h('tr', {}, h('td', {}, h('b', {}, row.name)), ...r.corr_keys.map(k => {
+            const v = row.values[k.key];
+            const bg = v >= 0.99 ? 'var(--panel)' : v >= 0.6 ? 'var(--warn-soft)' : v <= 0.35 ? 'var(--good-soft)' : 'var(--accent-soft)';
+            return h('td', { class: 'num corr-cell', style: `background:${bg}` }, v != null ? v.toFixed(2) : '—');
+          }))))))) : null;
+      const sleeveKeys = Object.keys(r.weights || {});
+      const nameOf = k => (r.available?.[k]?.name || k);
+      const yrCard = h('div', { class: 'card' }, h('h3', {}, '分年度表现（* = 不满一年）'),
+        h('div', { class: 'tbl-wrap mt-s' }, h('table', { class: 'mini' },
+          h('thead', {}, h('tr', {}, ['年份', '联合组合', '组合回撤', ...sleeveKeys.map(nameOf), '宽基持有'].map((t, i) => h('th', { class: i ? 'r' : '' }, t)))),
+          h('tbody', {}, r.by_year.map(y => h('tr', {}, h('td', {}, y.year + (y.partial ? '*' : '')),
+            h('td', { class: 'num r ' + dirClass(y.blend) }, h('b', {}, fmtPct(y.blend, 1))),
+            h('td', { class: 'num r' }, fmtPct(y.blend_dd, 1)),
+            ...sleeveKeys.map(k => h('td', { class: 'num r muted' }, fmtPct(y.sleeves[k], 1))),
+            h('td', { class: 'num r muted' }, fmtPct(y.bench, 1))))))));
+      out.append(corrCard ? h('div', { class: 'grid c2 mt', style: 'align-items:start' }, corrCard, yrCard) : h('div', { class: 'mt' }, yrCard));
+      if (r.note) out.append(h('p', { class: 'hint mt-s' }, r.note));
+    }
+
     /** 低风险组合：定期调仓、等金额持有综合分前 N 名（与选股页「低风险组合」同一引擎、同一成交规则与费用）。 */
     function factorForm() {
       form.append(h('div', { class: 'tabs' }, KINDS.map(([k, l]) => h('button', { class: S.kind === k ? 'on' : '', onclick: () => { S.kind = k; renderForm(); } }, l))),
@@ -68,6 +167,8 @@ export function backtestPanel(sub = 'hist') {
           h('label', { class: 'f' }, '样本外起点', h('input', { type: 'date', value: S.fp_oos, oninput: e => { S.fp_oos = e.target.value; } })),
           num('fp_equity', '起始资金（元）', '1000')),
         h('div', { class: 'grid c4 mt-s' }, num('fp_n', '持有只数', '1'), num('fp_days', '每几个交易日调仓', '1'), num('fp_buffer', '换手缓冲（前 几×N 名不卖）', '0.5'),
+          num('fp_max_ind', '单行业上限（0=不限，默认 2）', '1')),
+        h('div', { class: 'grid c4 mt-s' },
           h('label', { class: 'f' }, '综合分', h('select', { onchange: e => { S.fp_score = e.target.value; } },
             [['lowrisk', '低换手 + 低波动（默认）'], ['lowrisk_rev', '再加短期反转（已否决，对照用）']].map(([v, l]) => h('option', { value: v, selected: S.fp_score === v ? true : null }, l))))),
         h('p', { class: 'hint mt-s' }, '调仓日与实盘日历对齐（从 2018-01-02 起每 N 个交易日）；T 日收盘出名单、T+1 开盘成交，涨停开盘买不进、跌停开盘卖不出；佣金（最低 5 元）、印花税、过户费、滑点都计入。全市场 8 年约 1~2 分钟。'),
@@ -94,7 +195,7 @@ export function backtestPanel(sub = 'hist') {
         const st = strategyOverride();
         let params = { strategy: st };
         if (S.kind === 'factor') params = { factor: { start: S.start || null, end: S.end || null, oos_start: S.fp_oos || null, n: +S.fp_n, rebalance_days: +S.fp_days,
-          buffer: +S.fp_buffer, score: S.fp_score, equity: +S.fp_equity } };
+          buffer: +S.fp_buffer, max_per_industry: +S.fp_max_ind || 0, score: S.fp_score, equity: +S.fp_equity } };
         if (S.kind === 'single_factor') params = { strategy: { start: S.start || null, end: S.end || null } };
         if (S.kind === 'event_study') params = { strategy: st, n_random: +S.n_random, setups: st.setups };
         if (S.kind === 'compare') params = { strategy: st };

@@ -40,7 +40,7 @@ PUBLIC_API = ("/api/ping", "/api/auth/login", "/api/auth/logout")
 MUST_CHANGE_OK = ("/api/auth/me", "/api/auth/password", "/api/auth/logout", "/api/ping")
 ADMIN_ONLY = ("/api/accounts", "/api/settings", "/api/notify", "/api/upgrade", "/api/datasources", "/api/data/health", "/api/storage", "/api/backups", "/api/restart")
 USER_WRITE = ("/api/watchlist", "/api/kline/list", "/api/account", "/api/positions", "/api/trades", "/api/alerts", "/api/auth", "/api/me",
-              "/api/analysis")         # 最后这条是只读的「筛选」查询（用 POST 只是因为条件多），不改任何数据
+              "/api/analysis", "/api/backtest/blend")   # 最后两条是只读查询（用 POST 只是因为参数多），不改任何数据
 
 MESSAGES = {
     "none": "请先登录", "expired": "登录已过期，请重新登录", "kicked": "这个账号已在另一台设备登录，你已被下线",

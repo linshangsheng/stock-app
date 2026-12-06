@@ -1064,7 +1064,7 @@ def _factor_job(conn, market: str, params: dict) -> dict:
     p = {k: v for k, v in (params.get("factor") or {}).items() if v not in (None, "")}
     sid = "factor-portfolio"
     trials = count_trials(conn, market, sid) + 1
-    over = {k: p[k] for k in ("score", "n", "rebalance_days", "buffer") if k in p}
+    over = {k: p[k] for k in ("score", "n", "rebalance_days", "buffer", "max_per_industry") if k in p}
     res = fpm.backtest(conn, market, over, p.get("start"), p.get("end"), p.get("oos_start"), float(p.get("equity") or 100000),
                        align=bool(p.get("align", True)))
     res["kind"] = "factor"

@@ -80,16 +80,40 @@ def rank_order(vals: np.ndarray) -> np.ndarray:
     return valid[np.argsort(-vals[valid], kind="stable")]
 
 
-def select_targets(order, held, n: int, buffer: float) -> tuple[list, dict]:
-    """调仓规则：已持有且仍在前 buffer×N 名的继续拿着；其余名额按排名从高到低补满 N 只。返回 (目标名单, 名次)。"""
+def select_targets(order, held, n: int, buffer: float, industry_of=None, max_per_industry: int = 0) -> tuple[list, dict]:
+    """调仓规则：已持有且仍在前 buffer×N 名的继续拿着；其余名额按排名从高到低补满 N 只。
+    max_per_industry > 0 时限制单一行业最多入选只数（避免如券商/建筑过度集中）。返回 (目标名单, 名次)。"""
     rank = {j: r for r, j in enumerate(order, 1)}
     keep = sorted((j for j in held if rank.get(j, 10 ** 9) <= buffer * n), key=lambda j: rank[j])
-    target, ks = list(keep), set(keep)
+    cap = int(max_per_industry or 0)
+
+    def _ind(j):
+        if industry_of is None:
+            return None
+        v = industry_of[j] if isinstance(industry_of, (list, tuple, np.ndarray)) else industry_of.get(j)
+        return v if (isinstance(v, str) and v) else None
+
+    target, ks, cnt = [], set(), {}
+    for j in keep:
+        ik = _ind(j)
+        if cap > 0 and ik and cnt.get(ik, 0) >= cap:
+            continue
+        target.append(j)
+        ks.add(j)
+        if ik:
+            cnt[ik] = cnt.get(ik, 0) + 1
     for j in order:
         if len(target) >= n:
             break
-        if j not in ks:
-            target.append(j)
+        if j in ks:
+            continue
+        ik = _ind(j)
+        if cap > 0 and ik and cnt.get(ik, 0) >= cap:
+            continue
+        target.append(j)
+        ks.add(j)
+        if ik:
+            cnt[ik] = cnt.get(ik, 0) + 1
     return target, rank
 
 
@@ -158,6 +182,8 @@ class Data:
         self.ol_dn = self.flags["open_limit_down"].to_numpy()
         self.l2a = self.l2.to_numpy()
         self.board = [boards.get(s) for s in self.syms]
+        imap = dict(conn.execute("SELECT symbol, industry FROM industry_map").fetchall())
+        self.ind = [imap.get(s) for s in self.syms]
         self.minlot = np.array([execution.min_lot(b) for b in self.board], dtype=np.float64)
         self._score_cache: dict[str, np.ndarray] = {}
 
@@ -210,6 +236,8 @@ class Data:
         self.l2a = cat("l2", False, bool)
         self._score_cache = {m: cat("s_" + m, None, np.float64) for m in methods}
         self.board = [boards.get(s) for s in self.syms]
+        imap = dict(conn.execute("SELECT symbol, industry FROM industry_map").fetchall())
+        self.ind = [imap.get(s) for s in self.syms]
         self.minlot = np.array([execution.min_lot(b) for b in self.board], dtype=np.float64)
 
     def score(self, method: str) -> np.ndarray:
@@ -250,6 +278,7 @@ def run(D: Data, params: dict | None = None, start: str | None = None, end: str 
     p = {**fp_cfg(), **(params or {})}
     n, every, method = int(p["n"]), int(p["rebalance_days"]), p["score"]
     buffer = float(p.get("buffer", 2.0))
+    max_ind = int(p.get("max_per_industry") or 0)
     skip_unaffordable = bool(p.get("skip_unaffordable", True))
     slip = float(settings.cfg()["execution"]["slippage"] if slippage is None else slippage)
     costs = costs or (settings.cfg()["costs"]["cn"] if D.market == "CN" else settings.cfg()["costs"]["us"])
@@ -325,7 +354,7 @@ def run(D: Data, params: dict | None = None, start: str | None = None, end: str 
                 with np.errstate(invalid="ignore"):
                     afford = D.rC[t] * D.minlot * (1 + slip) <= per
                 order = [int(j) for j in order if afford[j] or int(j) in hold]
-            target, _ = select_targets([int(j) for j in order], list(hold), n, buffer)
+            target, _ = select_targets([int(j) for j in order], list(hold), n, buffer, getattr(D, "ind", None), max_ind)
             tset = set(target)
             pend_sell = {j for j in hold if j not in tset}
             pend_buy = {j: per for j in target if j not in hold}
@@ -442,7 +471,7 @@ def report(r: dict, benches: dict[str, pd.Series], oos_start: str | None = None,
                   "avg_hold_days": round(float(np.mean([t["days"] for t in tr])), 1) if tr else None, "n_rebalance": r["n_rebalance"],
                   "equity0": round(float(eq.iloc[0]), 2), "equity1": round(float(eq.iloc[-1]), 2)},
         "final_holdings": [{"symbol": s, "name": names.get(s, s)} for s in r["final_holdings"]],
-        "params": {k: r["params"].get(k) for k in ("score", "n", "rebalance_days", "buffer")},
+        "params": {k: r["params"].get(k) for k in ("score", "n", "rebalance_days", "buffer", "max_per_industry")},
     }
 
 
@@ -506,13 +535,13 @@ def summary_key(asof: str, equity: float) -> str:
     """回测摘要的缓存键：参数 / 分给组合的资金变了立即重算；数据日按「周」计——2018 年至今的长回测多一天数据结论不变，
     没必要每天花约 2 分钟重算（盘后任务链里最慢的一步），每周第一次更新时重算一次。"""
     c = fp_cfg()
-    keys = ("score", "n", "rebalance_days", "buffer", "anchor", "backtest_start", "oos_start", "skip_unaffordable")
+    keys = ("score", "n", "rebalance_days", "buffer", "max_per_industry", "anchor", "backtest_start", "oos_start", "skip_unaffordable")
     try:
         y, w, _ = date.fromisoformat(asof).isocalendar()
         period = f"{y}-W{w:02d}"
     except ValueError:
         period = asof
-    raw = json.dumps({"asof": period, "eq": equity, "p": {k: c.get(k) for k in keys}, "v": 4}, sort_keys=True)
+    raw = json.dumps({"asof": period, "eq": equity, "p": {k: c.get(k) for k in keys}, "v": 5}, sort_keys=True)
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
 
@@ -640,6 +669,7 @@ def live_plan(conn, ctx: dict, acct: dict, positions: list[dict], market: str = 
     """用选股的全市场面板（数据截止日收盘）算今天的目标名单，与「组合」持仓比较得出卖 / 买 / 继续持有。"""
     cfg = fp_cfg()
     n, buffer, method = int(cfg["n"]), float(cfg.get("buffer", 2.0)), cfg["score"]
+    max_ind = int(cfg.get("max_per_industry") or 0)
     F, l2, P = ctx["feat"].f, ctx["l2"], ctx["panel"]
     last = P.dates[-1]
     Fl = {k: F[k].loc[[last]] for k in ("turnover_ma20", "atr_pct", "ret_20") if k in F}
@@ -662,10 +692,11 @@ def live_plan(conn, ctx: dict, acct: dict, positions: list[dict], market: str = 
         top = order[: n + len(held)]
         skipped = [s for s in top if s not in held and not afford(s)][:5]
         order = [s for s in order if s in held or afford(s)]
-    target, rank = select_targets(order, held, n, buffer)
+    industry = ctx.get("industry")
+    ind_map = industry.to_dict() if industry is not None and len(industry) else None
+    target, rank = select_targets(order, held, n, buffer, ind_map, max_ind)
     tset = set(target)
     status = P.status.loc[last] if hasattr(P, "status") else None
-    industry = ctx.get("industry")
     names = ctx["names"]
 
     def fval(k, s):
@@ -699,7 +730,12 @@ def live_plan(conn, ctx: dict, acct: dict, positions: list[dict], market: str = 
         row.update(id=p["id"], qty=p["qty"], avg_cost=p["avg_cost"], open_date=p["open_date"], in_target=s in tset,
                    value=round(px * p["qty"], 2) if px else None, pnl_pct=round(px / p["avg_cost"] - 1, 4) if px and p["avg_cost"] else None)
         if not row["in_target"]:
-            row["why"] = "已不在交易池（停牌 / ST / 成交额不足等）" if row["rank"] is None else f"排名跌到第 {row['rank']}（超过前 {int(buffer * n)} 名）"
+            if row["rank"] is None:
+                row["why"] = "已不在交易池（停牌 / ST / 成交额不足等）"
+            elif row["rank"] <= int(buffer * n) and max_ind > 0:
+                row["why"] = f"同行业持股达到上限（每行业最多 {max_ind} 只），让位给同行业排名更高的股票"
+            else:
+                row["why"] = f"排名跌到第 {row['rank']}（超过前 {int(buffer * n)} 名）"
         holdings.append(row)
     sched = schedule(conn, last)
     started = bool(held_pos)
@@ -715,7 +751,7 @@ def live_plan(conn, ctx: dict, acct: dict, positions: list[dict], market: str = 
         mode = "hold"
         head = f"持有 {len(held_pos)} 只，不用操作。下次调仓：{sched['next_rebalance']} 收盘后出名单（还有 {sched['days_left']} 个交易日）"
     return {"status": "ok", "as_of": last, "mode": mode, "headline": head, "schedule": sched,
-            "params": {"score": method, "n": n, "rebalance_days": int(cfg["rebalance_days"]), "buffer": buffer},
+            "params": {"score": method, "n": n, "rebalance_days": int(cfg["rebalance_days"]), "buffer": buffer, "max_per_industry": max_ind},
             "allocation": {**al, "equity": equity, "sleeve": sleeve, "per_stock": None if per is None else round(per, 2)},
             "universe": int(l2.loc[last].sum()), "targets": targets, "holdings": holdings,
             "skipped_expensive": [{"symbol": s, "name": names.get(s, s), "close": round(float(close.get(s)), 2)} for s in skipped],

@@ -6,6 +6,13 @@ import { state } from './api.js';
 import { h, toast } from './util.js';
 import { cacheClear, prefs } from './db.js';
 
+// 「退出登录」没能传到服务器（断网 / 服务器重启 / 公网 IP 变了连不上）：服务器上的登录还在。记一笔，下次连上服务器先补一次退出，
+// 连不上的时候页面先停在登录页，不再显示成「还登录着」（以前这种情况下点退出没有任何反应，页面刷新后又是上一个人的缓存数据）。
+const pending = {
+  get: () => { try { return localStorage.getItem('pendingLogout') === '1'; } catch { return false; } },
+  set: v => { try { if (v) localStorage.setItem('pendingLogout', '1'); else localStorage.removeItem('pendingLogout'); } catch { /* 隐私模式 */ } },
+};
+
 export const isAdmin = () => state.user?.role === 'admin';
 export const applyRole = () => { document.documentElement.dataset.role = state.user?.role || 'user'; };   // CSS：html[data-role=user] .admin-only { display:none }
 
@@ -42,6 +49,7 @@ export function loginScreen(message = '') {
       catch { show('连不上后端，请确认软件在运行'); btn.disabled = false; btn.textContent = '登录'; return; }
       if (!r.ok) { show(r.data.detail || '登录失败'); btn.disabled = false; btn.textContent = '登录'; p.value = ''; p.focus(); return; }
       prefs.set('lastUser', u.value.trim());
+      pending.set(false);                                // 新的登录顶掉了旧的（Cookie 换了）：之前没传到服务器的退出不用再补
       await clearLocalCaches();
       document.getElementById('login-root')?.remove();
       if (r.data.kicked) toast('这个账号在另一台设备上的登录已被挤下线（同一账号同一时间只能一处登录）', 'ok');
@@ -81,6 +89,12 @@ export function forcePasswordScreen(defaultPw = false) {
 
 /** 启动时：确认已登录。成功返回当前账号（后端连不上返回 null，交给 api.js 的离线提示）。 */
 export async function ensureLogin(message = '') {
+  if (pending.get()) {                                   // 上次点了退出但没传到服务器：先补一次
+    let ok = false, reached = true;
+    try { ok = (await jfetch('/auth/logout', {})).ok; } catch { reached = false; }
+    if (ok) pending.set(false);
+    else if (!reached) { await loginScreen('刚才点的「退出登录」还没传到服务器（现在连不上服务器）。服务器恢复后会自动补上；在这之前请不要在这台设备上使用。'); return ensureLogin(); }
+  }
   let me;
   try { me = await jfetch('/auth/me'); } catch { return null; }
   if (me.ok) {
@@ -94,7 +108,9 @@ export async function ensureLogin(message = '') {
 }
 
 export async function logout() {
-  try { await jfetch('/auth/logout', {}); } catch { /* 连不上也照样回登录页 */ }
+  let done = false;
+  try { done = (await jfetch('/auth/logout', {})).ok; } catch { /* 连不上 */ }
+  if (!done) pending.set(true);                          // 服务器那边没退成：记下来，下次连上先补一次（见上面的说明）
   await clearLocalCaches();
   location.reload();
 }

@@ -35,7 +35,7 @@ export function comboCard(d) {
     const base = (height, showTime) => ({
       height, width: boxes[0].clientWidth,
       layout: { background: { type: 'solid', color: c.bg }, textColor: c.text, fontSize: 11, fontFamily: 'ui-sans-serif, system-ui, "Microsoft YaHei"' },
-      grid: { vertLines: { color: c.grid }, horzLines: { color: c.grid } },
+      grid: { vertLines: { color: c.grid, visible: false }, horzLines: { color: c.grid } },
       rightPriceScale: { borderColor: c.grid, minimumWidth: 72 },            // 三张图右侧刻度等宽，时间轴才能上下对齐
       timeScale: { borderColor: c.grid, visible: showTime, rightOffset: 3 },
       crosshair: { mode: 0 }, localization: { locale: 'zh-CN' },
@@ -55,9 +55,10 @@ export function comboCard(d) {
     };
     const temp = line(ch[1], d.temp, TEMP_COLOR, '');
     temp.applyOptions({ priceFormat: { type: 'custom', formatter: v => v.toFixed(0) + '%' } });
-    for (const z of d.temp_lines) temp.createPriceLine({ price: z.v, color: z.v < 50 ? '#2f7ed8' : '#e24b4a', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: z.label });
+    // 参考虚线不在右侧刻度叠放色块（axisLabelVisible: false），避免与当前值标签挤在一起遮挡纵轴刻度
+    for (const z of d.temp_lines) temp.createPriceLine({ price: z.v, color: z.v < 50 ? '#2f7ed8' : '#e24b4a', lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: `${z.v}% ${z.label}` });
     const panic = d.panic.map((p, i) => line(ch[2], p.values, PANIC_COLORS[i % 2], ''));
-    if (panic[0]) for (const z of d.panic[0].lines || []) panic[0].createPriceLine({ price: z.v, color: z.label.includes('恐慌') ? '#e24b4a' : '#e6a23c', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: z.label });
+    if (panic[0]) for (const z of d.panic[0].lines || []) panic[0].createPriceLine({ price: z.v, color: z.label.includes('恐慌') ? '#e24b4a' : '#e6a23c', lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: `${z.v} ${z.label}` });
 
     // 同步缩放 / 拖动（三张图的数据点一一对应，按逻辑位置同步即可）
     let syncing = false;

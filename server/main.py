@@ -127,6 +127,12 @@ def _set_session_cookie(resp, token: str, request: Request) -> None:
     resp.set_cookie(accounts.COOKIE, token, max_age=accounts.SESSION_DAYS * 86400, httponly=True, samesite="lax", secure=https, path="/")
 
 
+def _clear_session_cookie(resp, request: Request) -> None:
+    """退出登录时删 Cookie：删除用的 Set-Cookie 要和登录时设的属性一致（HttpOnly / Secure / SameSite / Path）。严格的浏览器（Safari 等）对「属性对不上的覆盖 / 删除」不认账，退出看起来成功、Cookie 却还在。"""
+    https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    resp.delete_cookie(accounts.COOKIE, path="/", httponly=True, samesite="lax", secure=https)
+
+
 def _auth_fail(status: int, code: str) -> JSONResponse:
     return JSONResponse({"detail": accounts.MESSAGES.get(code, "请先登录"), "code": code}, status_code=status)
 
@@ -192,7 +198,7 @@ def auth_login(request: Request, body: dict = Body(...)):
 def auth_logout(request: Request):
     accounts.logout(request.cookies.get(accounts.COOKIE))
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(accounts.COOKIE, path="/")
+    _clear_session_cookie(resp, request)
     return resp
 
 
@@ -1680,6 +1686,20 @@ def backtest_job(jid: str):
     return j
 
 
+@app.post("/api/backtest/blend")
+def backtest_blend(body: dict = Body(default={}), market: str = "CN"):
+    """组合配置沙盒：把宽基 ETF 规则 / 低风险组合 / 美股 200 日线 / 现金按比例合成，秒级测算联合表现与相关性矩阵。"""
+    from . import blend
+    market = _need_cn(market)
+    return blend.run_blend(
+        market=market,
+        weights=body.get("weights"),
+        rebalance=str(body.get("rebalance") or "monthly"),
+        oos_start=str(body.get("oos_start") or "2023-01-01"),
+        cash_yield=float(body.get("cash_yield", 0.015) or 0.0),
+    )
+
+
 @app.get("/api/backtest/runs")
 def backtest_runs(market: str = "CN", limit: int = 30):
     market = _need_cn(market)
@@ -1730,13 +1750,20 @@ def notify_put(body: dict = Body(...)):
 
 
 @app.post("/api/notify/test")
-def notify_test():
-    """用已保存的设置发一封测试邮件。"""
+def notify_test(body: dict = Body(default={})):
+    """用已保存的设置发送测试提醒。channel: email（默认）| webhook。"""
     from . import notify
-    body = "\n".join(["这是一封测试邮件：看到它说明邮件提醒的设置是对的。", "",
-                      "之后恐慌日、ETF 规则信号、需要处理的持仓出现时，会按设置发到这个邮箱。",
-                      "（这封测试邮件不构成任何投资建议。）"])
-    ok, msg = notify.send_mail("【顺势】测试邮件", body)
+    ch = str((body or {}).get("channel") or "email").lower()
+    if ch == "webhook":
+        msg_body = "\n".join(["这是一条测试推送：看到它说明 Webhook 设置是对的。", "",
+                              "之后恐慌日、ETF 规则信号、需要处理的持仓出现时，会按设置推送到这个通道。",
+                              "（测试消息不构成任何投资建议。）"])
+        ok, msg = notify.send_webhook("【顺势】测试推送", msg_body)
+        return {"ok": ok, "message": msg}
+    msg_body = "\n".join(["这是一封测试邮件：看到它说明邮件提醒的设置是对的。", "",
+                          "之后恐慌日、ETF 规则信号、需要处理的持仓出现时，会按设置发到这个邮箱。",
+                          "（这封测试邮件不构成任何投资建议。）"])
+    ok, msg = notify.send_mail("【顺势】测试邮件", msg_body)
     return {"ok": ok, "message": msg}
 
 

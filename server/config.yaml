@@ -108,12 +108,12 @@ market_view:
   evidence_extra_us: "QQQ"          # 美股 = 纳斯达克100（QQQ）
   index_rule:
     cost_per_side: 0.0005           # ETF 单边成本（佣金 + 滑点），ETF 免印花税
-    trend:   {weight: 0.5, ma: 20, band: 0.02, top_k: 2, mom_days: 20}
-             # 趋势仓：收盘 > MA20×1.02 买、< MA20×0.98 卖；且只做近 20 日涨幅排前 2 的指数（掉出前 2 也卖）。
-             # 轮动依据（5 个宽基组合）：样本内 Sharpe 0.40→0.57、回撤 -15.5%→-12.8%；样本外 0.71→0.79、-13.7%→-11.0%（年化 6.9%→5.9%）。
-             # 同时检验过「按波动率减仓」「按 1/ATR 分配资金」：样本内都更差，不采用。top_k: 0 = 关闭轮动
-             # 参数敏感度（一次动一个参数）：MA 15~30、band 1%~3%、top_k 1~3、抄底阈值 12%~18%、止盈宽度 75%~85%、持有 30~50 天、
-             # 止损 2.5~3.5 ATR，样本外 Sharpe 都在 0.68~0.92（持有 0.31）——是「平台」不是尖峰，故不再微调
+    trend:   {weight: 0.5, ma: 20, band: 0.02, top_k: 2, mom_days: 20, mom_mode: slope_r2, rank_buffer: 3, trend_mode: sma, band_atr_k: 0}
+             # 趋势仓：收盘 > MA20×1.02 买、< MA20×0.98 卖；且只做近 20 日趋势质量（对数回归斜率×R²）排前 2 的指数，已持有则掉出前 3 才卖（缓冲带减少临界换手）。
+             # 实证依据（tools/trend_research.py，5 宽基 10 年前 60% IS / 后 40% OOS）：
+             #   · 裸 20 日涨幅无缓冲：IS +3.99% / -12.81% / Sharpe 0.55，OOS +5.14% / -14.19% / 0.66，年换手 11.34
+             #   · 斜率×R² + 缓冲(出前3)：IS +4.49% / -13.46% / Sharpe 0.59，OOS +5.58% / -14.38% / 0.68，年换手 7.77（换手降 31.5%）
+             #   · KAMA20 样本内外均劣于 SMA20（OOS Sharpe 0.55 vs 0.66），故保持 trend_mode: sma；band_atr_k: 0 为固定带宽。top_k: 0 = 关闭轮动
     washout: {weight: 0.5, enter_below: 0.15, exit_above: 0.80, max_hold_days: 40, stop_atr_k: 3.0, atr_n: 20,     # 抄底仓
               take_profit_pct: 0, take_profit_atr: 0, ref_take_profit: [0.05, 0.10]}
               # 固定止盈默认不设：回测里 +5% / +8% / +10% / +3ATR / +5ATR 的样本内 Sharpe 都低于不止盈（恐慌后的反弹常走得更远）。
@@ -276,6 +276,9 @@ factor_portfolio:
   n: 10                             # 持有只数（组合资金 20 万以上可改 20，分散更好）
   rebalance_days: 20                # 每几个交易日调仓一次
   buffer: 2.0                       # 已持有的股票只要仍在前 buffer×N 名就不卖（减少换手）
+  max_per_industry: 2               # 单一行业最多持有只数（0 = 不限）。tools/trend_research.py --factor 全市场 2018~2026 验证：
+                                    # 不限：IS -1.45% / Sharpe -0.07，OOS +16.07% / 回撤 -12.30% / Sharpe 1.29，全程 +5.86%
+                                    # 限 2 只：IS +0.91% / Sharpe +0.14，OOS +16.89% / 回撤 -11.91% / Sharpe 1.36，全程 +7.64%（且避免券商/建筑扎堆）
   skip_unaffordable: true           # 一手都买不起的（如 3000 元买不了茅台）跳过、名额让给下一名：样本内完全一样，样本外小资金 +0.3~0.6%/年
   anchor: "2018-01-02"              # 调仓日历起点：从这天起每 rebalance_days 个交易日一次（实盘与回测同一套日历）
   backtest_start: "2018-01-01"      # 选股页「回测证据」的起点
@@ -363,6 +366,9 @@ notify:
   host: ""                          # 常见邮箱（QQ / 163 / Gmail 等）按发件邮箱自动填
   port: 465
   security: ssl                     # ssl | starttls | none
+  webhook_enabled: false            # Webhook 推送开关（支持企业微信 / 飞书 / 钉钉 / Bark / 通用 JSON）
+  webhook_url: ""                   # Webhook 完整地址（含 token/key，只存 user_config.yaml，不进备份、不从接口返回）
+  webhook_type: auto                # auto | wecom | feishu | dingtalk | bark | generic
   events: {panic: true, etf: true, positions: true}
 
 # 3.26.6 备份（相对路径相对于数据目录 data/）

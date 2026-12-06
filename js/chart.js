@@ -34,7 +34,7 @@ function baseOptions(c, height) {
   return {
     height,
     layout: { background: { type: 'solid', color: c.bg }, textColor: c.text, fontFamily: 'ui-sans-serif, system-ui, "Microsoft YaHei"', fontSize: 11 },
-    grid: { vertLines: { color: c.grid }, horzLines: { color: c.grid } },
+    grid: { vertLines: { color: c.grid, visible: false }, horzLines: { color: c.grid } },
     rightPriceScale: { borderColor: c.grid },
     timeScale: { borderColor: c.grid, rightOffset: 4, timeVisible: false },
     crosshair: { mode: 0 },     // 0 = Normal：十字光标精确读数（4.7）
@@ -47,7 +47,7 @@ const MA_COLORS = { ma5: '#f59e0b', ma10: '#8b5cf6', ma20: '#2563eb', ma50: '#0e
 export class StockChart {
   constructor(mainEl, subEl) {
     this.mainEl = mainEl; this.subEl = subEl;
-    this.main = null; this.sub = null; this.priceLines = []; this.maSeries = {}; this.subSeries = [];
+    this.main = null; this.sub = null; this.priceLines = []; this.maSeries = {}; this.maHidden = new Set(); this.subSeries = [];
     this.legendEl = null; this.subKind = 'macd'; this.payload = null; this._ro = null; this._syncing = false;
   }
 
@@ -64,6 +64,15 @@ export class StockChart {
     this.main.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
     this.legendEl = document.createElement('div');
     this.legendEl.className = 'chart-legend';
+    this.legendEl.addEventListener('click', e => {
+      const chip = e.target.closest('.ma-chip');
+      if (!chip) return;
+      const k = chip.dataset.ma;
+      if (!k || !this.maSeries[k]) return;
+      if (this.maHidden.has(k)) this.maHidden.delete(k); else this.maHidden.add(k);
+      this.maSeries[k].applyOptions({ visible: !this.maHidden.has(k) });
+      this._legend(null);
+    });
     this.mainEl.parentElement.append(this.legendEl);
     this.main.subscribeCrosshairMove(p => this._legend(p));
     if (this.subEl) {
@@ -96,8 +105,10 @@ export class StockChart {
     const prev = idx > 0 ? bars[idx - 1].close : null;
     const chg = prev ? cur.close / prev - 1 : null;
     const ma = Object.entries(this.maSeries).map(([k, s]) => {
+      const hidden = this.maHidden.has(k);
       const v = p && p.seriesData ? p.seriesData.get(s) : null;
-      return v ? `<span style="color:${MA_COLORS[k]}">${k.toUpperCase()} ${fmtPrice(v.value)}</span>` : '';
+      const val = v ? ' ' + fmtPrice(v.value) : '';
+      return `<span class="ma-chip${hidden ? ' off' : ''}" data-ma="${esc(k)}" title="点击切换 ${esc(k.toUpperCase())} 显示/隐藏" style="color:${MA_COLORS[k]}">${esc(k.toUpperCase())}${hidden ? '' : val}</span>`;
     }).join('');
     this.legendEl.innerHTML = `<span>${esc(p && p.time ? p.time : bars[bars.length - 1]?.time || '')}</span>` +
       `<span>开 ${fmtPrice(cur.open)} 高 ${fmtPrice(cur.high)} 低 ${fmtPrice(cur.low)} 收 ${fmtPrice(cur.close)}</span>` +
@@ -116,7 +127,8 @@ export class StockChart {
     this.maSeries = {};
     for (const [k, data] of Object.entries(payload.ma || {})) {
       if (opts.hideMa?.includes(k)) continue;
-      const s = this.main.addLineSeries({ color: MA_COLORS[k] || c.accent, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      const lw = k === 'ma200' ? 1.8 : k === 'ma20' ? 1.5 : 1;
+      const s = this.main.addLineSeries({ color: MA_COLORS[k] || c.accent, lineWidth: lw, visible: !this.maHidden.has(k), priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
       s.setData(data);
       this.maSeries[k] = s;
     }
