@@ -11,6 +11,7 @@ import os
 import sqlite3
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,10 +34,17 @@ from .datasource_cn import get_source
 from .jobs import manager
 from .panel import load_panel
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _startup()
+    yield
+
+
 ROOT = settings.ROOT
 app = FastAPI(title=f"{APP_NAME} · 本地后端", version=__version__, contact={"name": AUTHOR, "email": EMAIL},
               license_info={"name": f"{LICENSE} License", "url": "/LICENSE"},
-              description=f"{COPYRIGHT}，{LICENSE} 许可开源。个人研究工具，规则输出不构成投资建议。")
+              description=f"{COPYRIGHT}，{LICENSE} 许可开源。个人研究工具，规则输出不构成投资建议。",
+              lifespan=_lifespan)
 
 
 # ---- 工具 ---------------------------------------------------------------------
@@ -440,17 +448,29 @@ def kline(symbol: str, market: str = "CN", period: str = "D", adj: str = "qfq", 
             F["macd_hist"] = (F["macd_dif"] - F["macd_dea"]) * 2
             F["rsi14"] = feats.rsi(wd[["close"]], 14)["close"]
             d = wd
+        bb_mid = d["close"].rolling(20, min_periods=20).mean()
+        bb_sd = d["close"].rolling(20, min_periods=20).std(ddof=0)
+        bb_up, bb_lo = bb_mid + 2 * bb_sd, bb_mid - 2 * bb_sd
         d = d.tail(limit)
 
         def series(s):
             s = s.reindex(d.index)
             return [{"time": t, "value": None if v != v else round(float(v), 4)} for t, v in zip(d.index, s.values) if v == v]
 
+        box10 = None
+        if period.upper() == "D" and len(daily) >= 12:
+            prev10 = daily.iloc[-11:-1]
+            bhi, blo = float(prev10["high"].max()), float(prev10["low"].min())
+            if blo > 0 and bhi >= blo:
+                box10 = {"hi": round(bhi, 3), "lo": round(blo, 3), "width_pct": round((bhi - blo) / blo, 4),
+                         "from": prev10.index[0], "to": prev10.index[-1]}
+
         out = {"symbol": symbol, "name": sec["name"] if sec else symbol, "industry": ind["industry"] if ind else None,
                "board": sec["board"] if sec else None, "period": period.upper(), "adj": adj,
                "bars": [{"time": t, "open": round(r.open, 3), "high": round(r.high, 3), "low": round(r.low, 3),
                          "close": round(r.close, 3), "volume": None if r.volume != r.volume else float(r.volume),
-                         "amount": None if r.amount != r.amount else float(r.amount)} for t, r in zip(d.index, d.itertuples())]}
+                         "amount": None if r.amount != r.amount else float(r.amount)} for t, r in zip(d.index, d.itertuples())],
+               "bb": {"up": series(bb_up), "lo": series(bb_lo)}, "box10": box10}
         ov = set(overlays.split(","))
         if "ma" in ov:
             out["ma"] = {k: series(F[k]) for k in ("ma5", "ma10", "ma20", "ma50", "ma200") if k in F}
@@ -999,6 +1019,39 @@ def portfolio_health(market: str = "CN", date: str | None = None):
     if res.get("error"):
         raise HTTPException(409, "尚无行情数据")
     return res
+
+
+@app.get("/api/portfolio/equity")
+def portfolio_equity_get(market: str = "CN"):
+    """实盘净值曲线（剔除出入金的 TWR 曲线 + 同期基准对比）。"""
+    market = _scan_ok(market)
+    return _wrap(market, **{k: v for k, v in portfolio.equity_curve(market).items() if k != "market"})
+
+
+@app.post("/api/portfolio/equity")
+def portfolio_equity_post(body: dict = Body(...), market: str = "CN"):
+    """记录某日账户总净值与当日净出入金（+转入 / -转出）。"""
+    market = _scan_ok(market)
+    try:
+        item = portfolio.record_equity_snapshot(
+            market, body.get("date") or date.today().isoformat(),
+            body["equity"], body.get("cash_flow", 0.0), body.get("note"))
+    except (KeyError, ValueError, TypeError) as e:
+        raise HTTPException(400, f"净值记录参数错误：{e}")
+    return _wrap(market, item=item)
+
+
+@app.delete("/api/portfolio/equity/{day}")
+def portfolio_equity_delete(day: str, market: str = "CN"):
+    market = _scan_ok(market)
+    portfolio.delete_equity_snapshot(market, day)
+    return {"ok": True}
+
+
+@app.get("/api/portfolio/summary")
+def portfolio_summary(fx_usd: float = 7.20, fx_hkd: float = 0.92):
+    """跨市场（A股 / 美股 / 港股）资产总览：按参考汇率折算为人民币。"""
+    return portfolio.cross_market_summary(fx_usd, fx_hkd)
 
 
 @app.get("/api/trades")
@@ -1840,7 +1893,6 @@ def splash():
     return FileResponse(ROOT / "splash.html")
 
 
-@app.on_event("startup")
 def _startup():
     if settings.cfg()["jobs"].get("scan_on_startup", True):
         manager.schedule()

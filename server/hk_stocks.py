@@ -63,8 +63,48 @@ def _get_json(path: str, params: dict, timeout: float = 40, tries: int = 2) -> d
     raise RuntimeError(f"{type(last).__name__}: {str(last)[:100]}")
 
 
+SINA_LIST_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHKStockData"
+
+
+def fetch_list_sina(top: int = UNIVERSE_TOP, stop=None, progress=None) -> list[dict]:
+    """新浪港股行情列表（东财被限流时的备用源）：按成交额降序分页取前 top 只。"""
+    import requests
+    out, pages = [], (top + PAGE - 1) // PAGE
+    headers = {"User-Agent": UA["User-Agent"], "Referer": "https://vip.stock.finance.sina.com.cn/"}
+    for p in range(1, pages + 1):
+        if stop and stop():
+            break
+        try:
+            r = requests.get(SINA_LIST_URL, params={"page": p, "num": PAGE, "sort": "amount", "asc": 0, "node": "qbgg_hk"},
+                             headers=headers, timeout=25)
+            r.raise_for_status()
+            rows = r.json() or []
+        except Exception as e:  # noqa: BLE001
+            log.info("hk sina list page %d failed: %s", p, e)
+            break
+        if not isinstance(rows, list) or not rows:
+            break
+        for row in rows:
+            try:
+                code = str(row.get("symbol") or "").strip()
+                price = float(row.get("lasttrade") or 0)
+                amount = float(row.get("amount") or 0)
+                vol = float(row.get("volume") or 0)
+                pct = float(row["changepercent"]) if row.get("changepercent") not in (None, "") else None
+            except (TypeError, ValueError):
+                continue
+            if code.isdigit() and not code.startswith("8") and price > 0 and amount > 0:
+                out.append({"symbol": sym_of(code), "name": str(row.get("name") or code), "price": price,
+                            "pct": pct, "volume": vol, "amount": amount, "mcap": None})
+        if progress:
+            progress(p, pages)
+        if len(rows) < PAGE:
+            break
+    return out[:top]
+
+
 def fetch_list(top: int = UNIVERSE_TOP, stop=None, progress=None) -> list[dict]:
-    """东财港股列表：按成交额从大到小取前 top 只。中途某页失败就用已取到的（返回的名单会短一些，调用方可以看长度）。"""
+    """东财港股列表：按成交额从大到小取前 top 只。东财完全不可用时自动切换新浪备用源。"""
     out, pages = [], (top + PAGE - 1) // PAGE
     for p in range(1, pages + 1):
         if stop and stop():
@@ -88,14 +128,28 @@ def fetch_list(top: int = UNIVERSE_TOP, stop=None, progress=None) -> list[dict]:
             progress(p, pages)
         if len(rows) < PAGE:
             break
+    if not out and not (stop and stop()):
+        log.info("hk list: eastmoney empty/failed, trying sina fallback")
+        try:
+            out = fetch_list_sina(top, stop, progress)
+        except Exception as e:  # noqa: BLE001
+            log.info("hk sina list fallback failed: %s", e)
     return out[:top]
 
 
 def refresh_universe(conn, top: int = UNIVERSE_TOP, stop=None, progress=None) -> dict:
     items = fetch_list(top, stop, progress)
+    prev_l1 = conn.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1 AND symbol LIKE 'hk.%'").fetchone()[0]
+    if prev_l1 > 0 and len(items) < min(top, prev_l1) * 0.7 and not (stop and stop()):
+        # 东财中途限流截断时，尝试新浪备用源补全；若仍不足则保留旧名单
+        try:
+            alt = fetch_list_sina(top, stop, progress)
+            if len(alt) > len(items):
+                items = alt
+        except Exception as e:  # noqa: BLE001
+            log.info("hk sina list rescue failed: %s", e)
     if not items:
         raise RuntimeError("没有取到港股名单（网络或数据源暂时不可用）")
-    prev_l1 = conn.execute("SELECT COUNT(*) FROM securities WHERE in_l1=1 AND symbol LIKE 'hk.%'").fetchone()[0]
     if prev_l1 > 0 and len(items) < min(top, prev_l1) * 0.7:
         raise RuntimeError(f"只取到 {len(items)} 只港股名单（原池 {prev_l1} 只），疑似数据源限流中断，保留旧名单")
     today = date.today().isoformat()

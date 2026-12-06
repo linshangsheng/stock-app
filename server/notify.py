@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 MARKET_NAME = {"CN": "A股", "US": "美股"}
 EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 WEBHOOK_TYPES = ("auto", "wecom", "feishu", "dingtalk", "bark", "generic")
+ALL_EVENTS = ("panic", "etf", "positions", "near_signal", "daily_digest")
+_DEFAULT_EVENTS = {"panic": True, "etf": True, "positions": True, "near_signal": False, "daily_digest": False}
 MAX_PANIC_MAILS = 10                      # 与「每个恐慌日买 1/10、最多 10 份」的计划一致
 
 # 常见邮箱的 SMTP 服务器：(域名, 服务器, 端口, 加密, 怎么拿授权码)
@@ -144,7 +146,7 @@ def public_config() -> dict:
     w_url = (c.get("webhook_url") or "").strip()
     return {"enabled": bool(c.get("enabled")), "sender": c.get("sender") or "", "password_set": bool(c.get("password")),
             "recipients": c.get("recipients") or "", "host": c.get("host") or "", "port": int(c.get("port") or 465),
-            "security": c.get("security") or "ssl", "events": {"panic": True, "etf": True, "positions": True, **(c.get("events") or {})},
+            "security": c.get("security") or "ssl", "events": {**_DEFAULT_EVENTS, **(c.get("events") or {})},
             "ready": ready, "status": "会发送" if ready else f"不会发送：{why}", "preset": preset_for(c.get("sender") or ""),
             "webhook_enabled": bool(c.get("webhook_enabled")), "webhook_url_set": bool(w_url),
             "webhook_type": c.get("webhook_type") or "auto",
@@ -178,7 +180,7 @@ def save_config(body: dict) -> dict:
     if new.get("webhook_type") not in WEBHOOK_TYPES:
         new["webhook_type"] = "auto"
     if isinstance(body.get("events"), dict):
-        new["events"] = {k: bool(v) for k, v in body["events"].items() if k in ("panic", "etf", "positions")}
+        new["events"] = {k: bool(v) for k, v in body["events"].items() if k in ALL_EVENTS}
     if new.get("sender") and not EMAIL_RE.match(new["sender"]):
         raise ValueError("发件邮箱格式不对")
     if new.get("recipients") and not all(EMAIL_RE.match(x) for x in recipients(new)):
@@ -292,6 +294,67 @@ def positions_message(market: str, health: dict | None) -> tuple[str, str] | Non
     return f"【顺势】{name}持仓：{len(must)} 只需要处理", "\n".join(lines)
 
 
+def near_signal_message(market: str, mv: dict | None, threshold: float = 0.015) -> tuple[str, str] | None:
+    """临近触发预警（默认关闭，需主动勾选）：指数收盘距买入/离场线 ≤ 1.5%，或市场温度逼近冰点线（+3% 以内）时提前提醒。"""
+    if not mv or mv.get("status") != "ok":
+        return None
+    hits = []
+    for idx in mv.get("indices", []):
+        no = idx.get("next_open") or {}
+        if no.get("actions"):                    # 已经触发明天动作的不重复提醒
+            continue
+        cl = idx.get("close")
+        if not cl or cl <= 0:
+            continue
+        tr = idx.get("trend") or {}
+        if tr.get("holding") or tr.get("on"):
+            ex = no.get("exit_close")
+            if ex and 0 < (cl - ex) / cl <= threshold:
+                hits.append(f"{idx['name']} 距趋势仓离场线仅 {(cl - ex) / cl:.1%}（今收 {cl:.1f}，明收 < {ex:.1f} 触发卖出）")
+        else:
+            bc = no.get("buy_close")
+            rk_ok = tr.get("rank_ok")
+            if bc and rk_ok is not False and 0 < (bc - cl) / cl <= threshold:
+                hits.append(f"{idx['name']} 距趋势仓买入线仅差 {(bc - cl) / cl:.1%}（今收 {cl:.1f}，明收 ≥ {bc:.1f} 触发买入）")
+    th = mv.get("thermometer") or {}
+    b20 = th.get("b20")
+    cuts = th.get("cuts") or [0.15]
+    ice = float(cuts[0]) if cuts else 0.15
+    if b20 is not None and ice <= float(b20) <= ice + 0.03:
+        hits.append(f"全市场温度 {float(b20) * 100:.1f}%，逼近冰点线 {ice * 100:.0f}%（还差 {(float(b20) - ice) * 100:.1f} 个百分点）")
+    if not hits:
+        return None
+    name = MARKET_NAME.get(market, market)
+    body = "\n".join([f"{name}临近触发预警（未触发，提前做好资金或条件单准备）：", "", *[f"  · {x}" for x in hits], "",
+                      "规则仅看收盘确认，盘中不抢跑；具体点位见软件「选股 / 行情」页。"])
+    return f"【顺势】{name}临近触发：{len(hits)} 项接近阈值", body
+
+
+def daily_digest_message(market: str, day: str, mv: dict | None, scan: dict | None, health: dict | None) -> tuple[str, str] | None:
+    """每日盘后简报（心跳，默认关闭）：无论有无信号都发 4 行摘要，确认盘后任务链正常跑完。"""
+    name = MARKET_NAME.get(market, market)
+    th = (mv or {}).get("thermometer") or {}
+    b20 = th.get("b20")
+    zone = th.get("zone_name") or "—"
+    temp_str = f"{float(b20) * 100:.1f}%（{zone}）" if b20 is not None else "—"
+    regime = (scan or {}).get("regime") or "—"
+    n_cand = len((scan or {}).get("candidates") or [])
+    etf_acts = [f"{i['name']}：{'、'.join(i['next_open']['actions'])}" for i in (mv or {}).get("indices", [])
+                if (i.get("next_open") or {}).get("actions")]
+    etf_held = [i["name"] for i in (mv or {}).get("indices", []) if (i.get("position") or 0) > 0]
+    lv = ((health or {}).get("summary") or {}).get("levels") or {}
+    pos_str = f"必须处理 {lv.get('must', 0)} / 关注 {lv.get('watch', 0)} / 正常 {lv.get('ok', 0)}" if health and not health.get("error") else "无持仓数据"
+    lines = [
+        f"{name}盘后简报（数据日 {day}）",
+        f"  · 市场温度：{temp_str}　|　大盘闸门：{regime}",
+        f"  · 宽基 ETF：{'；'.join(etf_acts) if etf_acts else '明日无新买卖信号'}（当前持仓：{'、'.join(etf_held) if etf_held else '空仓'}）",
+        f"  · 波段候选：{n_cand} 只　|　持仓体检：{pos_str}",
+        "",
+        "以上为盘后例行摘要（心跳），不构成投资建议。",
+    ]
+    return f"【顺势】{name}盘后简报 {day}：{'有ETF信号' if etf_acts else '无新信号'}", "\n".join(lines)
+
+
 def after_scan(market: str, day: str, scan: dict, health: dict | None = None) -> dict:
     """盘后任务链扫描完成后调用。返回 {事件: 结果}；没设置 / 没打开时返回 {}。同一事件同一个交易日只发一次。
     管理员按「设置 → 提醒推送」发（支持邮件 + Webhook）；其他账号如果填了自己的提醒收件邮箱，用管理员配的发件服务器、按各自的持仓再发一份。"""
@@ -318,16 +381,25 @@ def after_scan(market: str, day: str, scan: dict, health: dict | None = None) ->
 
 def _send_events(market: str, day: str, scan: dict, health: dict | None, c: dict, suffix: str,
                  use_mail: bool = True, use_hook: bool = False) -> dict:
-    ev = {"panic": True, "etf": True, "positions": True, **(c.get("events") or {})}
+    ev = {**_DEFAULT_EVENTS, **(c.get("events") or {})}
     out: dict = {}
+    mv_cache: dict = {}
+
+    def get_mv():
+        if "v" not in mv_cache:
+            mv_cache["v"] = __import__("server.market_view", fromlist=["build"]).build(market)
+        return mv_cache["v"]
+
     with db.market_db(market) as conn:
         closed = mc.last_closed_trading_day(conn, market)
         if closed and day < closed:
             return {"skipped": "补跑的历史交易日，不发提醒"}
         builders = {
             "panic": lambda: panic_message(market, (scan.get("summary") or {}).get("panic")),
-            "etf": lambda: etf_message(market, __import__("server.market_view", fromlist=["build"]).build(market)),
+            "etf": lambda: etf_message(market, get_mv()),
             "positions": lambda: positions_message(market, health),
+            "near_signal": lambda: near_signal_message(market, get_mv()),
+            "daily_digest": lambda: daily_digest_message(market, day, get_mv(), scan, health),
         }
         for kind, build in builders.items():
             if not ev.get(kind):

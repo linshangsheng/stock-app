@@ -44,8 +44,15 @@
 - **港股自动更新与选股衔接修复**（`server/hk.py`、`server/hk_stocks.py`）：
   - `hk.auto_due()` 改为对比「最近已收盘港股交易日 vs 库内最新个股日线 / `data_asof`」，周末或盘前打开软件时若数据落后也会自动补跑；手动「立即更新港股数据」（只刷指数与估值）不再误拦自动更新。
   - 手动点「更新日线」跑完后自动调用 `hk_scan.run()` 刷新选股清单，无需再去选股页手动重算。
-  - `hk_stocks.refresh_universe()` 遇到东财限流中途截断（取回数量低于原池 70%）时拒绝覆盖，保留旧名单防止股票池意外缩水。
-- 新增测试：`tests/test_v12_upgrades.py`（斜率×R² 轮动与缓冲带、KAMA/ATR 无未来函数、低风险单行业上限、组合配置沙盒接口、Webhook 协议识别与隐私保护）；`tests/test_hk.py`、`tests/test_hk_stocks.py` 补齐港股周末补跑、更新后自动选股与残缺名单保护测试。
+  - `hk_stocks.refresh_universe()` 遇到东财限流中途截断（取回数量低于原池 70%）时拒绝覆盖，保留旧名单防止股票池意外缩水；同时新增新浪港股行情列表备用源（`fetch_list_sina`），东财失效或截断时自动切换补救。
+- **稳定性、性能、实盘账本与美股独立校准优化（第二轮）**：
+  - **数据源韧性**：拆分 `yfinance_index` 独立限流/熔断器（`server/config.yaml`、`server/datasource_us.py`），美股指数 / VIX / 关键均线查询不再受批量下载限流熔断连坐。
+  - **核心算子提速 & 框架清理**：`features.rolling_trend_r2()` 改用 NumPy `sliding_window_view` 分块向量化（与 `pandas.rolling.corr²` 误差 < 3e-8、NaN 零差异，提速约 4.6x~10x）；`server/main.py` 将已弃用的 `@app.on_event("startup")` 迁移为 FastAPI `lifespan`。
+  - **实盘净值曲线（TWR）与跨市场总览**（`server/db.py`、`server/portfolio.py`、`server/accounts.py`、`server/main.py`、`js/portfolio.js`）：新增 `equity_snapshots` 表与 `/api/portfolio/equity`（普通用户可读写），用 Modified Dietz 链式 TWR 剔除出入金扭曲并与基准同图对比；新增 `/api/portfolio/summary` 汇总 A 股 / 美股 / 港股资产并按参考汇率折算人民币。
+  - **Webhook 提醒增强**（`server/notify.py`、`server/config.yaml`、`js/settings.js`）：新增可选「临近触发预警（距买/卖线 ≤ 1.5% 或逼近冰点）」与「每日盘后摘要（心跳）」（默认关闭，按需在设置页勾选）。
+  - **个股 K 线画线与波动收缩叠加**（`server/main.py`、`js/chart.js`、`js/detail.js`、`js/kline.js`）：个股详情页同步接入画线 / 水平线 / 测距尺子与记住画线；`/api/kline` 新增 20 日布林带（`bb`）与近 10 日收缩箱体（`box10`），K 线工具栏支持一键显隐并记忆偏好。
+  - **美股宽基独立样本内外校准 & 否决记录**（`tools/factor_alpha_research.py`、`server/config.yaml`、`server/market_view.py`）：美股 2016~2026（SPY/QQQ/IWM/DIA）实证表明 A 股默认 `MA20±2%+短轮动` 磨损严重（换手 11.7x，IS +2.75%/Sh 0.34，OOS +7.00%/Sh 0.83），独立校准为 `MA120±2%` 无轮动后换手降 75%（2.9x），IS +6.32%/MDD -13.84%/Sh 0.58，OOS +9.28%/MDD -9.01%/Sh 0.81，正式写入 `markets.US` 覆盖层。同步检验的 A 股宽度 EMA3 平滑、波动率缩放，以及低风险组合叠加 20 日 MAX/偏度/日内反转/量能变异系数均在样本内外跑输基线（低风险叠加后换手翻倍至 10~16x），均已诚实否决、保留纯净基线。
+- 新增测试：`tests/test_v12_upgrades.py`、`tests/test_v13_round2.py`，以及 `tests/test_hk.py`、`tests/test_hk_stocks.py` 的港股自动更新专项测试。
 
 ### 修复（部署后：换了公网 IP，页面「退出登录」没反应）
 - **现象**：服务器上点「退出登录」没有任何反应，刷新后还是登录着。**这次的原因不在退出接口**（服务器上的 `/api/auth/logout` 正常，我在本机桌面 / 手机尺寸、本机 HTTP、模拟 Caddy 的 HTTPS 下都点过，都能退出）：这台 ECS 在 2026-11-25 22:01 停机再启动，**公网 IP 从 47.238.130.74 换成了 47.76.25.88**，而 Caddy 里写的还是旧 IP 的域名 `47-238-130-74.sslip.io`——sslip.io 的域名就是用 IP 拼的，旧域名不再指向这台机器；用新 IP 访问则被 Caddy 重定向到一个没有证书的 HTTPS 地址。网站整个连不上。装成 App 的页面靠 Service Worker 的缓存还能打开，接口全部连不上：页面显示的是上次的缓存快照，点「退出登录」时退出请求发不出去（代码里 `catch` 掉了），刷新后又从缓存打开，看起来就是「退不出去」。服务器的登录记录也印证：`accounts.db` 里所有会话的 `revoked` 只有 `kicked` / 空，**一次 `logout` 都没记到服务器**。

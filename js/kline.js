@@ -167,9 +167,16 @@ export const klineView = {
       const box = h('div', { class: 'chart-box' }, mainEl, subEl);
       const sub0 = prefs.get('klineSub', 'macd');
       const kind0 = sub0 === 'rs' && !k.rs ? 'macd' : sub0;
+      const bollBtn = h('button', { class: 'btn sm' + (prefs.get('chartBoll', false) ? ' primary' : ''), title: '叠加 20 日布林带上下轨（±2σ）', onclick: e => {
+        const on = !sc.showBoll; sc.setBoll(on); e.currentTarget.classList.toggle('primary', on);
+      } }, '布林带');
+      const boxBtn = k.box10 ? h('button', { class: 'btn sm' + (prefs.get('chartBox10', false) ? ' primary' : ''), title: `近 10 日箱体（${k.box10.from}~${k.box10.to}，振幅 ${(k.box10.width_pct * 100).toFixed(1)}%）`, onclick: e => {
+        const on = !sc.showBox10; sc.setBox10(on); e.currentTarget.classList.toggle('primary', on);
+      } }, '10日箱体') : null;
       const tools = h('div', { class: 'chart-tools' },
         seg([['D', '日K'], ['W', '周K']], S.period, v => { S.period = v; showStock(symbol); }),
         seg([['macd', 'MACD'], ['rsi', 'RSI'], ...(k.rs ? [['rs', '相对大盘']] : [])], kind0, v => { prefs.set('klineSub', v); sc.setSub(v); }),
+        bollBtn, boxBtn,
         h('span', { class: 'hint' }, `前复权 · ${k.period === 'W' ? '周线' : '日线'} · 数据截止 ${k.data_asof || k.asof_bar}`));
       const drawBar = h('div', { class: 'chart-tools' });
       const legendHost = h('div', { class: 'pane-body', style: 'padding-top:10px;padding-bottom:0' });

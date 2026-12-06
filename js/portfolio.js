@@ -7,6 +7,7 @@ import { parseTrades, fileToText } from './parse.js';
 import { toCSV } from './parse.js';
 import { keystatsTable } from './keystats.js';
 import { riskCard } from './riskview.js';
+import { lineChart } from './chart.js';
 
 const SETUPS = [['', '未标注'], ['factor', '低风险组合（不设止损）'], ['vcp', '波动收缩突破'], ['breakout', '突破'], ['pullback', '回踩'], ['oversold', '强势超跌']];
 const EXIT_REASONS = ['止损', '止盈', '移动止盈', '时间退出', '信号反转', '事件', '调仓', '主观'];
@@ -77,7 +78,7 @@ export const portfolio = {
     const el = ctx.listEl;
     const gen = ctx.gen;
     const alive = () => ctx.gen === gen;     // 切换市场后，旧市场迟到的数据不再画
-    const S = { tab: 'pos', health: null, trades: null, account: null };
+    const S = { tab: 'pos', health: null, trades: null, account: null, eqChart: null };
     ctx.refreshList = load;
 
     async function load() {
@@ -114,7 +115,7 @@ export const portfolio = {
       for (const p of ps) {
         const [lt, lc] = LEVEL[p.level];
         const fac = p.setup === 'factor';
-        el.append(h('button', { class: 'list-item level-' + p.level, onclick: () => { [...el.querySelectorAll('.list-item')].forEach(x => x.classList.remove('sel')); showDetail(ctx, p.symbol); } },
+        el.append(h('button', { class: 'list-item level-' + p.level, onclick: () => { [...el.querySelectorAll('.list-item')].forEach(x => x.classList.remove('sel')); S.eqChart?.destroy(); S.eqChart = null; showDetail(ctx, p.symbol); } },
           h('div', { class: 't1' }, h('span', { class: 'name' }, p.name), h('span', { class: 'code num' }, code(p.symbol)),
             h('span', { class: 'badge ' + (fac ? 'accent' : 'gray'), title: fac ? '低风险组合：不设止损止盈，调仓日按名单处理' : '个股波段：按止损 / 止盈执行' }, fac ? '组合' : '波段'),
             h('span', { class: 'badge ' + lc }, lt), h('span', { class: 'grow' }),
@@ -150,8 +151,9 @@ export const portfolio = {
       }
     }
 
-    // ---- 右侧概览：组合汇总 + 次日参数 + 复盘统计 ----
+    // ---- 右侧概览：组合汇总 + 跨市场总览 + 实盘净值曲线 + 次日参数 + 复盘统计 ----
     async function overview() {
+      S.eqChart?.destroy(); S.eqChart = null;
       const box = ctx.detailEl; clear(box); ctx.setMobileDetail(true);
       const sm = S.health?.summary;
       box.append(h('div', { class: 'mobile-top' }, h('button', { class: 'btn sm', onclick: () => ctx.setMobileDetail(false) }, '← 返回')));
@@ -171,6 +173,18 @@ export const portfolio = {
             h('td', {}, h('span', { class: 'badge ' + LEVEL[x.level][1] }, LEVEL[x.level][0]), ' ', x.action))))) : h('div', { class: 'hint' }, '今日无需调整。'),
           h('p', { class: 'hint mt-s' }, '体检只用日线数据：盘中触发由券商端条件单承担，系统给出的是次日参数，不是盘中盯盘。')));
       } else body.append(h('h2', {}, '组合概览'), h('p', { class: 'hint' }, '暂无体检数据。'));
+
+      // 实盘净值曲线（TWR · 剔除出入金）
+      const eqBox = h('div', { class: 'card mt' }, h('div', { class: 'card-title' }, h('h3', {}, '实盘净值曲线（TWR）'),
+        h('button', { class: 'btn sm primary', onclick: () => equityDlg() }, '+ 记录净值')), h('span', { class: 'spinner' }));
+      body.append(eqBox);
+      renderEquityCard(eqBox);
+
+      // 跨市场资产总览（A股 / 美股 / 港股 折算人民币）
+      const xmBox = h('div', { class: 'card soft mt' }, h('div', { class: 'card-title' }, h('h3', {}, '跨市场资产总览（折算 CNY）')), h('span', { class: 'spinner' }));
+      body.append(xmBox);
+      renderCrossMarketCard(xmBox);
+
       // 复盘统计
       const stBox = h('div', { class: 'mt' }, h('span', { class: 'spinner' }));
       body.append(h('h2', { class: 'mt', style: 'margin-bottom:6px' }, '交易复盘统计'), stBox);
@@ -191,6 +205,94 @@ export const portfolio = {
           dev.chased_entry ? h('p', { class: 'small' }, `追高入场（高于计划触发价 >1%）${dev.chased_entry.n} 笔：期望 ${dev.chased_entry.expectancy_r ?? '—'}R`) : null));
         if (js.live_vs_backtest?.some(x => x.backtest_expectancy_r != null)) stBox.append(h('p', { class: 'hint mt-s' }, '实盘 vs 回测（期望 R）：' + js.live_vs_backtest.map(x => `${x.setup} 实盘 ${x.live_expectancy_r ?? '—'} / 回测 ${x.backtest_expectancy_r ?? '—'}`).join('；')));
       } catch (e) { clear(stBox); stBox.append(h('div', { class: 'hint' }, e.message)); }
+    }
+
+    async function renderEquityCard(box) {
+      try {
+        const d = await get('/portfolio/equity', {}, { cache: false });
+        if (!alive()) return;
+        clear(box);
+        box.append(h('div', { class: 'card-title' },
+          h('h3', {}, `实盘净值曲线（TWR · 对比 ${d.bench_name || '基准'}）`),
+          h('button', { class: 'btn sm primary', onclick: () => equityDlg() }, '+ 记录净值')));
+        const s = d.summary;
+        if (!s || s.count < 1) {
+          box.append(h('p', { class: 'hint' }, '尚未记录实盘净值快照。每周或每次出入金时点「+ 记录净值」，系统会自动剔除转入 / 转出干扰，计算真实时间加权收益（TWR）并与基准同图对比。'));
+          return;
+        }
+        box.append(h('div', { class: 'grid c4' },
+          kv('累计 TWR 收益', fmtPct(s.twr_return), dirClass(s.twr_return)),
+          kv(`同期${d.bench_name || '基准'}`, s.bench_return != null ? fmtPct(s.bench_return) : '—', dirClass(s.bench_return)),
+          kv('实盘最大回撤', fmtPct(s.mdd), s.mdd < 0 ? 'down' : ''),
+          kv('净盈亏（剔除出入金）', fmtMoney(s.total_pnl), dirClass(s.total_pnl))));
+        if ((d.curve || []).length >= 2) {
+          const chartEl = h('div', { style: 'height:210px;margin-top:10px' });
+          box.append(chartEl);
+          const series = [{ name: '实盘净值', color: '#3b82f6', data: d.curve.map(x => ({ time: x.time, value: x.value })) }];
+          if ((d.bench || []).length >= 2) series.push({ name: d.bench_name || '基准', color: '#94a3b8', data: d.bench });
+          S.eqChart?.destroy();
+          S.eqChart = lineChart(chartEl, series, { height: 210, fmt: v => v.toFixed(3) });
+        } else {
+          box.append(h('p', { class: 'hint mt-s' }, `已记录 1 个起点（${s.from}，${fmtMoney(s.latest_equity)}），再记 1 条以上即可绘制净值曲线。`));
+        }
+        const recent = (d.items || []).slice(0, 6);
+        box.append(h('details', { class: 'mt-s' }, h('summary', { class: 'small muted', style: 'cursor:pointer' }, `净值快照明细（共 ${d.items.length} 条）`),
+          h('div', { class: 'tbl-wrap mt-s' }, h('table', {},
+            h('thead', {}, h('tr', {}, ['日期', '总净值', '当日出入金', '备注', ''].map((t, i) => h('th', { class: i === 1 || i === 2 ? 'r' : '' }, t)))),
+            h('tbody', {}, recent.map(r => h('tr', {},
+              h('td', { class: 'num' }, r.date), h('td', { class: 'num' }, fmtMoney(r.equity)),
+              h('td', { class: 'num ' + (r.cash_flow ? dirClass(r.cash_flow) : 'muted') }, r.cash_flow ? fmtSigned(r.cash_flow, 0) : '—'),
+              h('td', { class: 'small muted' }, r.note || ''),
+              h('td', {}, h('button', { class: 'btn sm ghost danger', onclick: async () => { await del('/portfolio/equity/' + r.date); renderEquityCard(box); } }, '删')))))))));
+      } catch (e) { clear(box); box.append(h('div', { class: 'hint' }, e.message)); }
+    }
+
+    function equityDlg() {
+      const a = S.account || {};
+      const f = { date: new Date().toISOString().slice(0, 10), equity: a.equity ?? '', cash_flow: '0', note: '' };
+      modal('记录实盘净值快照', h('div', {},
+        h('p', { class: 'hint' }, '填写收盘后券商账户总资产；如当日有银证转账，在「净出入金」填正数（转入）或负数（转出），系统用 Modified Dietz 链式法自动剔除出入金对收益率的扭曲。'),
+        h('div', { class: 'form-grid' },
+          h('label', { class: 'f' }, '日期', h('input', { type: 'date', value: f.date, oninput: e => { f.date = e.target.value; } })),
+          h('label', { class: 'f' }, '当日总净值', h('input', { type: 'number', step: 'any', value: f.equity, oninput: e => { f.equity = e.target.value; } })),
+          h('label', { class: 'f' }, '当日净出入金（+转入 / -转出）', h('input', { type: 'number', step: 'any', value: f.cash_flow, oninput: e => { f.cash_flow = e.target.value; } })),
+          h('label', { class: 'f' }, '备注（选填）', h('input', { type: 'text', value: f.note, placeholder: '如：周五复盘 / 转入定投', oninput: e => { f.note = e.target.value; } })))),
+        [{ label: '取消' }, { label: '保存', primary: true, onclick: async () => {
+          if (!f.equity || +f.equity <= 0) { toast('请填写大于 0 的账户净值', 'bad'); return false; }
+          await post('/portfolio/equity', { date: f.date, equity: +f.equity, cash_flow: +(f.cash_flow || 0), note: f.note || null });
+          toast('净值快照已保存', 'ok'); overview();
+        } }]);
+    }
+
+    async function renderCrossMarketCard(box) {
+      try {
+        const d = await get('/portfolio/summary', {}, { cache: false });
+        if (!alive()) return;
+        clear(box);
+        const t = d.totals || {};
+        box.append(h('div', { class: 'card-title' },
+          h('h3', {}, '跨市场资产总览（A 股 + 美股 + 港股）'),
+          h('span', { class: 'small muted num' }, `参考汇率 USD=${d.fx?.USD_CNY} · HKD=${d.fx?.HKD_CNY}`)));
+        if (!t.equity_cny && !t.open_positions) {
+          box.append(h('p', { class: 'hint' }, '在各市场录入账户净值或持仓后，这里自动按参考汇率折算为人民币，展示跨市场总仓位与权重。'));
+          return;
+        }
+        box.append(h('div', { class: 'grid c4' },
+          kv('合计净值（CNY）', fmtMoney(t.equity_cny)),
+          kv('合计市值（CNY）', fmtMoney(t.market_value_cny)),
+          kv('总仓位暴露', fmtPct(t.exposure_pct, 1, false)),
+          kv('持仓浮盈（CNY）', fmtMoney(t.unrealized_pnl_cny), dirClass(t.unrealized_pnl_cny))));
+        box.append(h('div', { class: 'tbl-wrap mt-s' }, h('table', {},
+          h('thead', {}, h('tr', {}, ['市场', '原币净值', '原币市值', '折合 CNY', '占比', '仓位', '持仓数'].map((x, i) => h('th', { class: i > 0 ? 'r' : '' }, x)))),
+          h('tbody', {}, (d.markets || []).map(m => h('tr', {},
+            h('td', {}, h('b', {}, m.label), ' ', h('span', { class: 'small muted' }, m.currency)),
+            h('td', { class: 'num' }, m.configured ? fmtMoney(m.equity_local) : '—'),
+            h('td', { class: 'num' }, m.open_positions ? fmtMoney(m.market_value_local) : '—'),
+            h('td', { class: 'num' }, m.configured ? fmtMoney(m.equity_cny) : '—'),
+            h('td', { class: 'num' }, m.weight_cny ? fmtPct(m.weight_cny, 1, false) : '—'),
+            h('td', { class: 'num' }, m.configured ? fmtPct(m.exposure_pct, 1, false) : '—'),
+            h('td', { class: 'num' }, m.open_positions ? `${m.open_positions} 只` : '—')))))));
+      } catch (e) { clear(box); box.append(h('div', { class: 'hint' }, e.message)); }
     }
 
     function accountDlg() {

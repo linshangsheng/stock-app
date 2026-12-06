@@ -2,6 +2,8 @@
 // 顶部报价区 + 日 / 周 K 线（lightweight-charts）+ 成交量 + 均线 + 触发价 / 止损线 / 成本线 + 信号与买卖点 + 关键指标卡。
 import { get, put, post, del, state } from './api.js';
 import { StockChart } from './chart.js';
+import { createDrawing } from './draw.js';
+import { prefs } from './db.js';
 import { h, clear, fmtPrice, fmtPct, fmtSigned, fmtAmount, fmtNum, dirClass, code, toast, esc, modal, copyText, download } from './util.js';
 import { openTradeForm } from './portfolio.js';
 import { planCard } from './plan.js';
@@ -9,11 +11,12 @@ import { keystatsCard } from './keystats.js';
 import { positionCard, rsCard } from './dayview.js';
 
 let chart = null;
+let draw = null;
 const SETUP_CN = { breakout: '突破', pullback: '回踩', vcp: '波动收缩突破', oversold: '强势超跌' };
 let seq = 0;
 
 let ksView = null;
-export function destroyDetail() { chart?.destroy(); chart = null; ksView?.destroy(); ksView = null; }
+export function destroyDetail() { draw?.destroy(); draw = null; chart?.destroy(); chart = null; ksView?.destroy(); ksView = null; }
 
 const IND = [
   ['rsi14', 'RSI(14)', v => fmtNum(v, 1)], ['macd_hist', 'MACD 柱', v => fmtSigned(v, 3)], ['vol_ratio', '量比', v => fmtNum(v, 2)],
@@ -88,12 +91,23 @@ export async function showDetail(ctx, symbol, meta = {}) {
   }
 
   const kind0 = chart?.subKind === 'rs' && !k.rs ? 'macd' : (chart?.subKind || 'macd');       // 换一只股票，副图保持上次选的
+  const bollOn0 = prefs.get('chartBoll', false);
+  const boxOn0 = prefs.get('chartBox10', false);
+  const bollBtn = h('button', { class: 'btn sm' + (bollOn0 ? ' primary' : ''), title: '叠加 20 日布林带上下轨（±2σ）', onclick: e => {
+    const on = !chart?.showBoll; chart?.setBoll(on); e.currentTarget.classList.toggle('primary', on);
+  } }, '布林带');
+  const boxBtn = k.box10 ? h('button', { class: 'btn sm' + (boxOn0 ? ' primary' : ''), title: `近 10 个交易日（${k.box10.from}~${k.box10.to}）收缩箱体上下沿，振幅 ${(k.box10.width_pct * 100).toFixed(1)}%`, onclick: e => {
+    const on = !chart?.showBox10; chart?.setBox10(on); e.currentTarget.classList.toggle('primary', on);
+  } }, '10日箱体') : null;
   const tools = h('div', { class: 'chart-tools' },
     seg([['D', '日K'], ['W', '周K']], ctx.detailPeriod || 'D', v => { ctx.detailPeriod = v; showDetail(ctx, symbol, meta); }),
     seg([['macd', 'MACD'], ['rsi', 'RSI'], ...(k.rs ? [['rs', '相对大盘']] : [])], kind0, v => chart?.setSub(v)),
+    bollBtn, boxBtn,
     h('button', { class: 'btn sm', title: '把当前图表导出为 PNG（分享图片）', onclick: () => exportImage(k.name, symbol) }, '导出图片'),
     h('button', { class: 'btn sm', title: '复制行情摘要文本', onclick: () => copyText(summaryText(k, last, chg, pct, lv)) }, '复制摘要'),
     h('span', { class: 'hint' }, adjLabel(k)));
+  const drawBar = h('div', { class: 'chart-tools' });
+  const drawLegend = h('div', { class: 'pane-body', style: 'padding-top:8px;padding-bottom:0' });
   const mainEl = h('div', { class: 'chart-main' });
   const subEl = h('div', { class: 'chart-sub' });
   const box = h('div', { class: 'chart-box' }, mainEl, subEl);
@@ -107,7 +121,7 @@ export async function showDetail(ctx, symbol, meta = {}) {
   const plan = lv.scan ? planCard(lv.scan, () => showDetail(ctx, symbol, meta)) : null;
   const subSeg = tools.querySelectorAll('.seg')[1];
   const showRs = () => { subSeg?.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.textContent === '相对大盘')); chart?.setSub('rs'); box.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); };
-  el.append(topBar(ctx), head, plan, ...info, tools, box, h('div', { class: 'pane-body' }, positionCard(k.position), rsCard(k.rs, k.bench_name, showRs, k.period), h('h3', { style: 'margin:14px 0 8px' }, '关键指标'), ind, finBox, flowBox,
+  el.append(topBar(ctx), head, plan, ...info, tools, drawBar, box, drawLegend, h('div', { class: 'pane-body' }, positionCard(k.position), rsCard(k.rs, k.bench_name, showRs, k.period), h('h3', { style: 'margin:14px 0 8px' }, '关键指标'), ind, finBox, flowBox,
     h('p', { class: 'hint mt' }, '指标全部由后端 features.py 统一计算（口径见需求书 3.6.1），前端只做展示。价格为前复权。')));
   if (state.market === 'US') {                         // 美股：Yahoo 关键统计（含 Forward P/E 历史、利润率、增速、自由现金流）
     ksView?.destroy();
@@ -115,11 +129,19 @@ export async function showDetail(ctx, symbol, meta = {}) {
     finBox.append(ksView.el);
   } else if (!HK) renderFin(finBox, symbol);
   if (!HK) renderFlow(flowBox, symbol);
-  destroyDetail();
+  draw?.destroy(); draw = null;
+  chart?.destroy(); chart = null;
   chart = new StockChart(mainEl, subEl);
   chart.subKind = kind0;
   chart.build();
   chart.setData(k);
+  draw = createDrawing({
+    mainEl, chart: () => chart.main, series: () => chart.candle,
+    dates: bars.map(b => b.time), bars: bars.map(b => [b.open, b.high, b.low, b.close]),
+    key: `${state.market}|${symbol}|${k.period}`,
+  });
+  drawBar.append(draw.toolbar);
+  drawLegend.append(draw.legend);
   ctx.currentSymbol = symbol;
 }
 

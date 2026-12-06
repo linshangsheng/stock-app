@@ -607,8 +607,8 @@ def build(market: str) -> dict:
         data = {"status": "ok", "date": br.index[-1], "data_asof": asof, "thermometer": thermometer(br, ev, market), "evidence": ev,
                 "indices": items, "portfolio": portfolio, "rotation": rotation(items), "rule": mv_cfg()["index_rule"],
                 "computed_at": datetime.now().isoformat(timespec="seconds"),
-                "note": "规则输出，不是投资建议。阈值来自 A 股 2016~2026 年数据的样本内选参、样本外检验；样本外抄底交易笔数少，统计不确定性大。"
-                        + ("美股使用同一套阈值，未经美股数据单独验证。" if market == "US" else "")}
+                "note": "规则输出，不是投资建议。A 股阈值来自 2016~2026 年数据的样本内选参、样本外检验；样本外抄底交易笔数少，统计不确定性大。"
+                        + ("美股趋势仓已用 2016~2026 年数据独立校准为 MA120±2%（无短动量轮动），抄底仓沿用宽度阈值。" if market == "US" else "")}
         with _lock:
             _cache[market] = {"key": key, "data": data}
         return data

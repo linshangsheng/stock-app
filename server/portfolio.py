@@ -23,12 +23,186 @@ def get_account(market: str) -> dict:
 
 
 def set_account(market: str, equity: float | None, cash: float | None, risk_per_trade: float | None) -> dict:
+    today = date.today().isoformat()
     with db.portfolio_db() as p:
         p.execute("INSERT INTO account(market,asof,equity,cash,risk_per_trade) VALUES(?,?,?,?,?) "
                   "ON CONFLICT(market) DO UPDATE SET asof=excluded.asof, equity=excluded.equity, cash=excluded.cash, "
                   "risk_per_trade=excluded.risk_per_trade",
-                  (market, date.today().isoformat(), equity, cash, risk_per_trade))
+                  (market, today, equity, cash, risk_per_trade))
+        if equity is not None and float(equity) > 0:
+            p.execute("INSERT OR IGNORE INTO equity_snapshots(market,date,equity,cash_flow,note) VALUES(?,?,?,0,'账户参数同步')",
+                      (market, today, float(equity)))
     return get_account(market)
+
+
+def record_equity_snapshot(market: str, day: str, equity: float, cash_flow: float = 0.0, note: str | None = None) -> dict:
+    """记录某日实盘总净值与当日净出入金（+转入 / -转出），用于计算剔除出入金影响的时间加权收益（TWR）。"""
+    day = (day or "").strip()
+    if len(day) < 8:
+        raise ValueError("日期格式须为 YYYY-MM-DD")
+    eq = float(equity)
+    if eq <= 0:
+        raise ValueError("账户净值须大于 0")
+    cf = float(cash_flow or 0.0)
+    with db.portfolio_db() as p:
+        p.execute("INSERT INTO equity_snapshots(market,date,equity,cash_flow,note) VALUES(?,?,?,?,?) "
+                  "ON CONFLICT(market,date) DO UPDATE SET equity=excluded.equity, cash_flow=excluded.cash_flow, note=excluded.note",
+                  (market, day, eq, cf, (note or "").strip() or None))
+        row = p.execute("SELECT * FROM equity_snapshots WHERE market=? AND date=?", (market, day)).fetchone()
+    return dict(row)
+
+
+def delete_equity_snapshot(market: str, day: str) -> None:
+    with db.portfolio_db() as p:
+        p.execute("DELETE FROM equity_snapshots WHERE market=? AND date=?", (market, day))
+
+
+def list_equity_snapshots(market: str) -> list[dict]:
+    with db.portfolio_db() as p:
+        return [dict(r) for r in p.execute("SELECT * FROM equity_snapshots WHERE market=? ORDER BY date ASC", (market,))]
+
+
+_BENCH_INDEX = {"CN": ("sh.000300", "沪深300"), "US": ("SPY", "标普500 (SPY)"), "HK": ("HK.HSI", "恒生指数")}
+
+
+def equity_curve(market: str = "CN") -> dict:
+    """实盘净值曲线：用 Modified Dietz 逐期链式 TWR 剔除出入金干扰，并与同期市场基准归一化对比。"""
+    market = market.upper()
+    rows = list_equity_snapshots(market)
+    bench_sym, bench_name = _BENCH_INDEX.get(market, ("sh.000300", "基准"))
+    if not rows:
+        return {"market": market, "items": [], "curve": [], "bench": [], "bench_name": bench_name, "summary": None}
+
+    nav = 1.0
+    peak = 1.0
+    mdd = 0.0
+    curve = []
+    net_cf = 0.0
+    for i, r in enumerate(rows):
+        eq = float(r["equity"])
+        cf = float(r.get("cash_flow") or 0.0)
+        if i == 0:
+            period_ret = 0.0
+        else:
+            prev_eq = float(rows[i - 1]["equity"])
+            denom = prev_eq + 0.5 * cf
+            period_ret = (eq - prev_eq - cf) / denom if denom > 0 else 0.0
+            nav *= max(0.01, 1.0 + period_ret)
+            net_cf += cf
+        peak = max(peak, nav)
+        dd = nav / peak - 1.0
+        mdd = min(mdd, dd)
+        curve.append({"time": r["date"], "value": round(nav, 4), "equity": round(eq, 2),
+                      "cash_flow": round(cf, 2), "period_ret": round(period_ret, 4), "dd": round(dd, 4)})
+
+    d0, d1 = rows[0]["date"], rows[-1]["date"]
+    bench_series = []
+    bench_ret = None
+    db_file = db.db_path(db.MARKET_DB.get(market, "ashare.db"))
+    if db_file.exists():
+        try:
+            with db.market_db(market) as conn:
+                brows = conn.execute(
+                    "SELECT date, close FROM index_bar WHERE symbol=? AND date>=? AND date<=? AND close IS NOT NULL ORDER BY date",
+                    (bench_sym, d0, d1)).fetchall()
+                if not brows:
+                    brows = conn.execute(
+                        "SELECT date, close FROM index_bar WHERE symbol=? AND date<=? AND close IS NOT NULL ORDER BY date DESC LIMIT 2",
+                        (bench_sym, d1)).fetchall()
+                    brows = list(reversed(brows))
+                if brows and brows[0]["close"]:
+                    base_c = float(brows[0]["close"])
+                    bench_series = [{"time": x["date"], "value": round(float(x["close"]) / base_c, 4)} for x in brows]
+                    bench_ret = round(float(brows[-1]["close"]) / base_c - 1.0, 4)
+        except Exception:
+            bench_series = []
+
+    tot_ret = nav - 1.0
+    span_days = (date.fromisoformat(d1) - date.fromisoformat(d0)).days if d1 >= d0 else 0
+    cagr = (nav ** (365.25 / span_days) - 1.0) if span_days >= 20 and nav > 0 else None
+    total_pnl = float(rows[-1]["equity"]) - float(rows[0]["equity"]) - net_cf
+    summary = {
+        "count": len(rows), "from": d0, "to": d1, "span_days": span_days,
+        "latest_equity": round(float(rows[-1]["equity"]), 2),
+        "start_equity": round(float(rows[0]["equity"]), 2),
+        "net_cash_flow": round(net_cf, 2),
+        "total_pnl": round(total_pnl, 2),
+        "twr_return": round(tot_ret, 4),
+        "cagr": None if cagr is None else round(cagr, 4),
+        "mdd": round(mdd, 4),
+        "bench_return": bench_ret,
+        "excess_return": None if bench_ret is None else round(tot_ret - bench_ret, 4),
+    }
+    return {"market": market, "items": list(reversed(rows)), "curve": curve,
+            "bench": bench_series, "bench_name": bench_name, "summary": summary}
+
+
+def cross_market_summary(fx_usd_cny: float = 7.20, fx_hkd_cny: float = 0.92) -> dict:
+    """跨市场（A股 / 美股 / 港股）实盘资产总览：按参考汇率折算为人民币，汇总持仓市值、现金与仓位暴露。"""
+    rates = {"CN": ("CNY", "A 股", 1.0), "US": ("USD", "美股", float(fx_usd_cny or 7.20)), "HK": ("HKD", "港股", float(fx_hkd_cny or 0.92))}
+    items = []
+    tot_eq = tot_mv = tot_cash = tot_pnl = 0.0
+    tot_pos = 0
+    for m, (ccy, label, fx) in rates.items():
+        acct = get_account(m)
+        pos = list_positions(m, "open")
+        mv_local = 0.0
+        pnl_local = 0.0
+        if pos:
+            prices: dict[str, float] = {}
+            db_file = db.db_path(db.MARKET_DB[m])
+            if db_file.exists():
+                try:
+                    with db.market_db(m) as conn:
+                        for p in pos:
+                            r = conn.execute("SELECT close FROM daily_bar WHERE symbol=? ORDER BY date DESC LIMIT 1", (p["symbol"],)).fetchone()
+                            if r and r["close"] is not None:
+                                prices[p["symbol"]] = float(r["close"])
+                except Exception:
+                    prices = {}
+            for p in pos:
+                px = prices.get(p["symbol"], float(p["avg_cost"] or 0.0))
+                qty = int(p["qty"] or 0)
+                mv_local += px * qty
+                pnl_local += (px - float(p["avg_cost"] or 0.0)) * qty
+        cash_local = float(acct["cash"]) if acct.get("cash") is not None else None
+        eq_local = float(acct["equity"]) if acct.get("equity") is not None else (
+            mv_local + (cash_local or 0.0) if (pos or cash_local is not None) else 0.0
+        )
+        if cash_local is None and acct.get("equity") is not None:
+            cash_local = max(0.0, eq_local - mv_local)
+        exposure = (mv_local / eq_local) if eq_local > 0 else 0.0
+        eq_cny = eq_local * fx
+        mv_cny = mv_local * fx
+        cash_cny = (cash_local or 0.0) * fx
+        pnl_cny = pnl_local * fx
+        tot_eq += eq_cny
+        tot_mv += mv_cny
+        tot_cash += cash_cny
+        tot_pnl += pnl_cny
+        tot_pos += len(pos)
+        items.append({
+            "market": m, "label": label, "currency": ccy, "fx_to_cny": round(fx, 4),
+            "asof": acct.get("asof"), "open_positions": len(pos),
+            "equity_local": round(eq_local, 2), "market_value_local": round(mv_local, 2),
+            "cash_local": round(cash_local or 0.0, 2), "unrealized_pnl_local": round(pnl_local, 2),
+            "equity_cny": round(eq_cny, 2), "market_value_cny": round(mv_cny, 2),
+            "cash_cny": round(cash_cny, 2), "unrealized_pnl_cny": round(pnl_cny, 2),
+            "exposure_pct": round(exposure, 4), "configured": acct.get("equity") is not None or bool(pos),
+        })
+    for it in items:
+        it["weight_cny"] = round(it["equity_cny"] / tot_eq, 4) if tot_eq > 0 else 0.0
+    return {
+        "fx": {"USD_CNY": round(float(fx_usd_cny or 7.20), 4), "HKD_CNY": round(float(fx_hkd_cny or 0.92), 4)},
+        "markets": items,
+        "totals": {
+            "equity_cny": round(tot_eq, 2), "market_value_cny": round(tot_mv, 2),
+            "cash_cny": round(tot_cash, 2), "unrealized_pnl_cny": round(tot_pnl, 2),
+            "exposure_pct": round(tot_mv / tot_eq, 4) if tot_eq > 0 else 0.0,
+            "open_positions": tot_pos,
+        },
+        "note": "汇率按参考值折算（非实时外汇牌价），市值按各市场库内最新收盘价估算。",
+    }
 
 
 def list_positions(market: str, status: str | None = "open") -> list[dict]:
@@ -424,4 +598,5 @@ def journal_stats(market: str = "CN", group_by: str = "setup,regime") -> dict:
 def export_all(market: str = "CN") -> dict:
     """持仓与交易日志导出（File API 的第二份人工可读备份，3.26.6）。"""
     return {"exported_at": datetime.now().isoformat(timespec="seconds"), "market": market,
-            "account": get_account(market), "positions": list_positions(market, None), "trades": list_trades(market)}
+            "account": get_account(market), "positions": list_positions(market, None), "trades": list_trades(market),
+            "equity_snapshots": list_equity_snapshots(market)}

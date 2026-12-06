@@ -2,6 +2,7 @@
 // 只做「数据格式适配 + 主题（涨跌配色、深浅色）+ 叠加物（均线、触发价、止损线、成本线、信号 / 买卖点标记）」，不自己实现 K 线渲染。
 // v4 不支持多面板，副图（MACD / RSI）用第二个与主图时间轴同步的图表实例实现（1.3.2 版本与副图）。
 import { esc, fmtPrice, fmtSigned } from './util.js';
+import { prefs } from './db.js';
 
 const LWC = () => window.LightweightCharts;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -48,6 +49,7 @@ export class StockChart {
   constructor(mainEl, subEl) {
     this.mainEl = mainEl; this.subEl = subEl;
     this.main = null; this.sub = null; this.priceLines = []; this.maSeries = {}; this.maHidden = new Set(); this.subSeries = [];
+    this.bbSeries = []; this.boxLines = []; this.showBoll = prefs.get('chartBoll', false); this.showBox10 = prefs.get('chartBox10', false);
     this.legendEl = null; this.subKind = 'macd'; this.payload = null; this._ro = null; this._syncing = false;
   }
 
@@ -133,9 +135,51 @@ export class StockChart {
       this.maSeries[k] = s;
     }
     this.setOverlays(payload);
+    this._renderBoll();
+    this._renderBox10();
     this.setSub(this.subKind);
     this._fitRange();
     this._legend(null);
+  }
+
+  setBoll(on) {
+    this.showBoll = !!on;
+    prefs.set('chartBoll', this.showBoll);
+    this._renderBoll();
+  }
+
+  _renderBoll() {
+    if (!this.main) return;
+    for (const s of this.bbSeries) { try { this.main.removeSeries(s); } catch { /* ignore */ } }
+    this.bbSeries = [];
+    if (!this.showBoll || !this.payload?.bb) return;
+    const opts = { color: 'rgba(56,189,248,0.7)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
+    for (const k of ['up', 'lo']) {
+      const data = this.payload.bb[k];
+      if (!data?.length) continue;
+      const s = this.main.addLineSeries(opts);
+      s.setData(data);
+      this.bbSeries.push(s);
+    }
+  }
+
+  setBox10(on) {
+    this.showBox10 = !!on;
+    prefs.set('chartBox10', this.showBox10);
+    this._renderBox10();
+  }
+
+  _renderBox10() {
+    if (!this.candle) return;
+    for (const pl of this.boxLines) { try { this.candle.removePriceLine(pl); } catch { /* ignore */ } }
+    this.boxLines = [];
+    const bx = this.payload?.box10;
+    if (!this.showBox10 || !bx) return;
+    const wTxt = bx.width_pct != null ? ` (幅${(bx.width_pct * 100).toFixed(1)}%)` : '';
+    this.boxLines.push(
+      this.candle.createPriceLine({ price: bx.hi, color: '#a855f7', lineWidth: 1, lineStyle: 3, axisLabelVisible: true, title: '10日箱顶' }),
+      this.candle.createPriceLine({ price: bx.lo, color: '#a855f7', lineWidth: 1, lineStyle: 3, axisLabelVisible: true, title: '10日箱底' + wTxt }),
+    );
   }
 
   _fitRange() {
@@ -211,7 +255,7 @@ export class StockChart {
     if (this.main) { disposeChart(this.main); this.main = null; }
     if (this.sub) { disposeChart(this.sub); this.sub = null; }
     this.legendEl?.remove(); this.legendEl = null;
-    this.priceLines = []; this.maSeries = {}; this.subSeries = [];
+    this.priceLines = []; this.maSeries = {}; this.subSeries = []; this.bbSeries = []; this.boxLines = [];
   }
 }
 

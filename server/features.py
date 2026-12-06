@@ -54,6 +54,36 @@ def rolling_rank_pct(df: pd.DataFrame, window: int, min_periods: int, chunk: int
     return pd.DataFrame(out, index=df.index, columns=df.columns)
 
 
+def rolling_trend_r2(logc: pd.DataFrame, window: int = 20, min_periods: int = 18, chunk: int = 200) -> pd.DataFrame:
+    """向量化计算每列对数收盘价在近 window 日内与时间下标线性回归的决定系数 R²（替代逐列 pandas rolling.corr）。"""
+    a = logc.to_numpy(dtype=np.float64)
+    T, N = a.shape
+    out = np.full((T, N), np.nan, dtype=np.float32)
+    if T == 0 or N == 0:
+        return pd.DataFrame(out, index=logc.index, columns=logc.columns)
+    ap = np.vstack([np.full((window - 1, N), np.nan, dtype=np.float64), a])
+    x = np.arange(window, dtype=np.float64)[None, None, :]
+    for j0 in range(0, N, chunk):
+        w = sliding_window_view(ap[:, j0:j0 + chunk], window, axis=0)     # (T, n, window)
+        m = np.isfinite(w)
+        cnt = m.sum(-1)
+        safe_cnt = np.maximum(cnt, 1)
+        y = np.where(m, w, 0.0)
+        xm = np.where(m, x, 0.0)
+        mean_x = xm.sum(-1) / safe_cnt
+        mean_y = y.sum(-1) / safe_cnt
+        dx = np.where(m, x - mean_x[..., None], 0.0)
+        dy = np.where(m, y - mean_y[..., None], 0.0)
+        sxx = (dx * dx).sum(-1)
+        syy = (dy * dy).sum(-1)
+        sxy = (dx * dy).sum(-1)
+        denom = sxx * syy
+        ok = (cnt >= min_periods) & (denom > 1e-18)
+        r2 = np.where(ok, np.clip((sxy * sxy) / np.where(ok, denom, 1.0), 0.0, 1.0), np.nan)
+        out[:, j0:j0 + chunk] = r2.astype(np.float32)
+    return pd.DataFrame(out, index=logc.index, columns=logc.columns)
+
+
 def cross_section_rank(df: pd.DataFrame, member: pd.DataFrame | None, min_sample: int) -> pd.DataFrame:
     """截面百分位 0~100（并列取平均名次）；样本数不足下限的日期输出 NaN。"""
     x = df.where(member) if member is not None else df
@@ -163,9 +193,8 @@ def compute_features(panel: Panel, l2: pd.DataFrame | None = None, bench_close: 
 
     # ---- 趋势质量 / 风险调整动量 ----
     F["pct_above_ma20_20d"] = (close > F["ma20"]).astype(np.float32).where(F["ma20"].notna()).rolling(20, min_periods=15).mean()
-    t = pd.Series(np.arange(len(close), dtype=np.float32), index=close.index)
     logc = np.log(close)
-    F["trend_r2"] = (logc.rolling(20, min_periods=18).corr(t)) ** 2
+    F["trend_r2"] = rolling_trend_r2(logc, 20, 18)
     F["risk_adj_mom20"] = F["ret_20"] / F["hv20"]
 
     # ---- RSI / MACD ----

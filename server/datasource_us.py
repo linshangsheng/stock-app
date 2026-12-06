@@ -69,6 +69,7 @@ class UsSource:
 
     def __init__(self):
         self.th = throttle.get("yfinance")
+        self.th_index = throttle.get("yfinance_index")       # 单指数 / VIX 独立熔断，不被美股或港股批量下载限流连坐
         self._yf = None
         n = int(settings.cfg().get("init", {}).get("us_threads", 1) or 1)
         self._threads: bool | int = n if n > 1 else False   # 批量下载的并发线程数；遇到限流自动降为单线程
@@ -189,7 +190,7 @@ class UsSource:
                 raise RateLimited(f"{symbol} 返回空数据")
             return df
 
-        df = self.th.call(once)
+        df = self.th_index.call(once)
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         out = pd.DataFrame({"date": df.index.strftime("%Y-%m-%d"), "open": df["Open"].to_numpy(), "high": df["High"].to_numpy(),

@@ -127,6 +127,10 @@ CREATE TABLE IF NOT EXISTS alerts(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   market TEXT NOT NULL, symbol TEXT NOT NULL, rule TEXT NOT NULL, active INTEGER DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS equity_snapshots(
+  market TEXT NOT NULL, date TEXT NOT NULL, equity REAL NOT NULL,
+  cash_flow REAL DEFAULT 0, note TEXT, PRIMARY KEY(market, date)
+);
 """
 
 _local = threading.local()

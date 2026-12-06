@@ -33,6 +33,7 @@ throttle:
   baostock: {min_delay: 0.1, max_delay: 0.4, backoff_base: 10, backoff_max: 80, breaker_failures: 3, breaker_pause: 600}
   akshare:  {min_delay: 1.5, max_delay: 3.0, backoff_base: 10, backoff_max: 80, breaker_failures: 3, breaker_pause: 600}
   yfinance: {min_delay: 2.0, max_delay: 5.0, backoff_base: 10, backoff_max: 80, breaker_failures: 3, breaker_pause: 600}
+  yfinance_index: {min_delay: 0.8, max_delay: 1.8, backoff_base: 5, backoff_max: 40, breaker_failures: 3, breaker_pause: 180}  # 独立于批量下载：单指数 / VIX 不被美股或港股批量限流连坐熔断
   eastmoney: {min_delay: 2.0, max_delay: 4.0, backoff_base: 20, backoff_max: 120, breaker_failures: 3, breaker_pause: 1800}   # 东财行情 / 数据中心：有 IP 级限流（M0 实测：连续密集请求后被断开），宁可慢
   tencent:  {min_delay: 0.3, max_delay: 0.8, backoff_base: 10, backoff_max: 60, breaker_failures: 3, breaker_pause: 600}    # 腾讯批量报价：一次 80 只，单次约 1~2 秒（2026-10-15 实测全部 A 股 60 个请求约 1~2 分钟）
   tencent_hist:   {min_delay: 0.3, max_delay: 0.8, backoff_base: 10, backoff_max: 60, breaker_failures: 4, breaker_pause: 600}   # 腾讯日K（BaoStock 的备用源）
@@ -369,7 +370,7 @@ notify:
   webhook_enabled: false            # Webhook 推送开关（支持企业微信 / 飞书 / 钉钉 / Bark / 通用 JSON）
   webhook_url: ""                   # Webhook 完整地址（含 token/key，只存 user_config.yaml，不进备份、不从接口返回）
   webhook_type: auto                # auto | wecom | feishu | dingtalk | bark | generic
-  events: {panic: true, etf: true, positions: true}
+  events: {panic: true, etf: true, positions: true, near_signal: false, daily_digest: false}
 
 # 3.26.6 备份（相对路径相对于数据目录 data/）
 # dir：每日备份（个人库 + 扫描 / 回测记录等不可重建数据，体积小）——建议放网盘同步目录；
@@ -390,6 +391,12 @@ markets:
     portfolio: {initial_equity: 100000}
     jobs: {data_ready_after_close_minutes: 30}
     features: {rps_min_sample: 300}
+    market_view:
+      index_rule:
+        # 美股 2016~2026（SPY/QQQ/IWM/DIA）独立 IS/OOS 校准（tools/factor_alpha_research.py --us）：
+        # A股默认 MA20±2%+短轮动在美股磨损严重（换手 11.7x，IS +2.75% Sh 0.34，OOS +7.00% Sh 0.83）；
+        # MA120±2% 无轮动：换手降 75%（2.9x），IS +6.32% MDD -13.84% Sh 0.58，OOS +9.28% MDD -9.01% Sh 0.81。
+        trend: {ma: 120, band: 0.02, top_k: 0, rank_buffer: 0}
   HK:                                # 港股：T+0、没有涨跌停、每手股数因股票而异（参数没有像 A 股那样回测校准，沿用的是通用默认值，见 README）
     regime: {benchmark: "HK.HSI"}
     execution: {slippage: 0.001, lot_size: 1}
