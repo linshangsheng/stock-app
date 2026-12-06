@@ -841,3 +841,14 @@ html[data-role="user"] .admin-only { display: none !important; }       /* 普通
 .ig-t { font-size: 15px; font-weight: 650; line-height: 1.45; margin-bottom: 8px; }
 .ig-img { border-radius: 14px; overflow: hidden; background: var(--bg); box-shadow: 0 0 0 .5px var(--line-strong); } .ig-img svg { display: block; width: 100%; height: auto; }
 .ig .hint { margin-top: 6px; }
+
+/* ---- 短线情绪条、快捷筛选模板、防透支标签、9:25 竞价算仓器 ---- */
+.sent-bar { margin: 8px 14px 4px; padding: 8px 12px; border-radius: var(--radius-sm); background: var(--panel); border-left: 3px solid var(--line-strong); }
+.sent-bar.sent-ok { border-left-color: var(--ok, #1fa463); }
+.sent-bar.sent-warn { border-left-color: var(--warn); }
+.sent-bar.sent-bad { border-left-color: var(--danger); background: var(--bad-soft); }
+.preset-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.warn-tag { background: var(--warn-soft) !important; color: var(--warn) !important; font-weight: 600; }
+.kbd-tip { font-size: 11.5px; color: var(--muted); opacity: .85; }
+.live-calc { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--panel); border: 1px dashed var(--line-strong); }
+tr.sel { background: var(--accent-soft); }

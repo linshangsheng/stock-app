@@ -358,6 +358,212 @@ def run_scan(market: str = "CN", scan_date: str | None = None, persist: bool = T
         return _run_scan(market, scan_date, persist, include_preview)
 
 
+def _short_term_sentiment(panel, l2: pd.DataFrame, flags: dict, feat, market: str, day: str) -> dict:
+    """短线情绪周期指标（全用盘后日线现算，零额外内存）：涨跌停家数、炸板率、昨日涨停溢价、最高连板高度、两市量能比与周期阶段。"""
+    dates = panel.dates
+    if day not in dates:
+        return {}
+    t = int(dates.get_loc(day))
+    mem = l2.iloc[t].fillna(False).to_numpy(dtype=bool)
+    rc = panel.raw["close"].to_numpy(dtype=np.float64)
+    ro = panel.raw["open"].to_numpy(dtype=np.float64)
+    rh = panel.raw["high"].to_numpy(dtype=np.float64)
+    amt = panel.amount.to_numpy(dtype=np.float64)
+    ret1 = feat.f["ret_1"].iloc[t].to_numpy(dtype=np.float64)
+    valid = mem & np.isfinite(ret1)
+    up_cnt = int((valid & (ret1 > 0)).sum())
+    dn_cnt = int((valid & (ret1 < 0)).sum())
+    b20 = feat.m["breadth_ma20"].iloc[t] if "breadth_ma20" in feat.m else np.nan
+    b20 = None if pd.isna(b20) else float(b20)
+
+    # 成交额相对前 5 日均额
+    amt_today = float(np.nansum(amt[t, mem])) if mem.any() else 0.0
+    amt_prev = [float(np.nansum(amt[i, l2.iloc[i].fillna(False).to_numpy(dtype=bool)])) for i in range(max(0, t - 5), t)]
+    amt_prev = [x for x in amt_prev if x > 0]
+    amt_ratio_5d = round(amt_today / (sum(amt_prev) / len(amt_prev)), 2) if amt_prev and amt_today > 0 else None
+
+    if market == "CN" and "limit_up" in flags:
+        lu_df = flags["limit_up"].fillna(False)
+        ld_df = flags["limit_down"].fillna(False) if "limit_down" in flags else None
+        lu_now = lu_df.iloc[t].to_numpy(dtype=bool) & mem
+        ld_now = (ld_df.iloc[t].to_numpy(dtype=bool) & mem) if ld_df is not None else (valid & (ret1 <= -0.095))
+        lu_cnt, ld_cnt = int(lu_now.sum()), int(ld_now.sum())
+        # 炸板：盘中最高价触及涨停（用前收 × (1 + 涨停阈值近似) 判断），但收盘未封板
+        broken_cnt = 0
+        if t >= 1:
+            prev_c = rc[t - 1]
+            # 用板块判断涨停幅度：20%（创业/科创近似用 ret_max >= 19.5% 识别，主板 9.5%）
+            is_20 = np.array([s.startswith(("sz.30", "sh.688")) for s in panel.symbols], dtype=bool)
+            lim_thr = np.where(is_20, 0.195, 0.095)
+            hi_ret = rh[t] / np.where(prev_c > 0, prev_c, np.nan) - 1.0
+            touched = mem & np.isfinite(hi_ret) & (hi_ret >= lim_thr)
+            broken_cnt = int((touched & ~lu_now).sum())
+        broken_rate = round(broken_cnt / max(1, lu_cnt + broken_cnt), 3) if (lu_cnt + broken_cnt) > 0 else 0.0
+
+        # 昨日涨停今日溢价（开盘溢价 & 收盘表现）
+        prev_lu_open, prev_lu_close, prev_lu_n = None, None, 0
+        if t >= 1:
+            prev_lu = lu_df.iloc[t - 1].to_numpy(dtype=bool) & l2.iloc[t - 1].fillna(False).to_numpy(dtype=bool)
+            pc = rc[t - 1]
+            ok_p = prev_lu & (pc > 0) & np.isfinite(ro[t]) & np.isfinite(rc[t])
+            prev_lu_n = int(ok_p.sum())
+            if prev_lu_n > 0:
+                prev_lu_open = round(float(np.mean(ro[t, ok_p] / pc[ok_p] - 1.0)), 4)
+                prev_lu_close = round(float(np.mean(rc[t, ok_p] / pc[ok_p] - 1.0)), 4)
+
+        # 最高连板高度（往前最多扫 15 个交易日）
+        max_streak = 0
+        if lu_cnt > 0:
+            cur = lu_now.copy()
+            for k in range(min(15, t + 1)):
+                if k == 0:
+                    max_streak = 1
+                else:
+                    cur = cur & lu_df.iloc[t - k].to_numpy(dtype=bool)
+                    if cur.any():
+                        max_streak = k + 1
+                    else:
+                        break
+
+        # 情绪周期判定
+        if ld_cnt >= 15 or (prev_lu_close is not None and prev_lu_close <= -0.015 and broken_rate >= 0.40) or (ld_cnt > lu_cnt and (b20 or 1.0) < 0.35):
+            phase, tone, note = "退潮警示", "bad", "跌停增多或昨涨停亏钱效应显现，短线宜控仓、忌接力追高"
+        elif b20 is not None and b20 < 0.15:
+            phase, tone, note = "冰点试错", "warn", "全市场温度处于冰点区，宽基 ETF 分批抄底占优，个股短线轻仓试错"
+        elif (prev_lu_close is not None and prev_lu_close >= 0.01) and lu_cnt >= 25 and broken_rate <= 0.35:
+            phase, tone, note = "活跃发酵", "ok", "涨停溢价为正且封板率良好，短线接力与蓄势突破环境较顺"
+        else:
+            phase, tone, note = "轮动震荡", "flat", "结构轮动为主，优先用临界蓄势条件单或低吸，避免高位追涨"
+        return {
+            "market": market, "date": day, "phase": phase, "tone": tone, "note": note,
+            "limit_up": lu_cnt, "limit_down": ld_cnt, "broken_up": broken_cnt, "broken_rate": broken_rate,
+            "prev_lu_n": prev_lu_n, "prev_lu_open": prev_lu_open, "prev_lu_close": prev_lu_close,
+            "max_streak": max_streak, "up": up_cnt, "down": dn_cnt,
+            "adv_ratio": round(up_cnt / max(1, up_cnt + dn_cnt), 3),
+            "amt_ratio_5d": amt_ratio_5d, "b20": None if b20 is None else round(b20, 4),
+        }
+
+    # 美股 / 港股：无涨跌停，用单日大涨 ≥7% / 大跌 ≤-7% 统计短线弹性
+    big_up = int((valid & (ret1 >= 0.07)).sum())
+    big_dn = int((valid & (ret1 <= -0.07)).sum())
+    if big_dn > big_up * 1.5 and big_dn >= 15:
+        phase, tone, note = "退潮警示", "bad", "大跌个股明显增多，短线风险偏好走弱"
+    elif b20 is not None and b20 < 0.15:
+        phase, tone, note = "冰点试错", "warn", "全市场处于短期超跌区，关注企稳修复"
+    elif big_up >= 20 and big_up > big_dn * 1.5:
+        phase, tone, note = "活跃发酵", "ok", "强势弹性标的活跃，突破胜率相对占优"
+    else:
+        phase, tone, note = "轮动震荡", "flat", "结构轮动，精选箱体蓄势与强势板块"
+    return {
+        "market": market, "date": day, "phase": phase, "tone": tone, "note": note,
+        "limit_up": big_up, "limit_down": big_dn, "broken_up": None, "broken_rate": None,
+        "prev_lu_n": 0, "prev_lu_open": None, "prev_lu_close": None, "max_streak": None,
+        "up": up_cnt, "down": dn_cnt, "adv_ratio": round(up_cnt / max(1, up_cnt + dn_cnt), 3),
+        "amt_ratio_5d": amt_ratio_5d, "b20": None if b20 is None else round(b20, 4),
+    }
+
+
+def _industry_snapshot(feat, l2: pd.DataFrame, ind_of: pd.Series, day: str) -> dict:
+    """当日行业 1 日 / 5 日等权涨跌与排名（现算，不占全市场缓存）。"""
+    if ind_of is None or not len(ind_of):
+        return {}
+    mem = l2.loc[day].fillna(False)
+    r1 = feat.f["ret_1"].loc[day].where(mem).clip(-0.25, 0.25)
+    r5 = feat.f["ret_5"].loc[day].where(mem).clip(-0.6, 0.8) if "ret_5" in feat.f else pd.Series(np.nan, index=r1.index)
+    df = pd.DataFrame({"ind": ind_of.reindex(r1.index), "r1": r1, "r5": r5}).dropna(subset=["ind"])
+    if df.empty:
+        return {}
+    g = df.groupby("ind").agg(r1=("r1", "mean"), r5=("r5", "mean"), n=("r1", "count"))
+    g = g[g["n"] >= 2]
+    if g.empty:
+        return {}
+    g["rank5"] = g["r5"].rank(ascending=False, method="min")
+    n_ind = len(g)
+    return {k: {"r1": _f(row["r1"]), "r5": _f(row["r5"]), "rank5": int(row["rank5"]) if pd.notna(row["rank5"]) else None, "n_ind": n_ind}
+            for k, row in g.iterrows()}
+
+
+def _short_warn_tags(board: str | None, ret1: float | None, ret3: float | None, vol_ratio: float | None) -> list[str]:
+    """短线防追高/防爆量提示标签（不硬删除，方便短线主观避坑）。"""
+    tags = []
+    cap1 = 0.10 if board in ("chinext", "star") else 0.06
+    if ret1 is not None and ret1 > cap1:
+        tags.append(f"单日涨 {ret1 * 100:.1f}%（防次日回落）")
+    if ret3 is not None and ret3 > 0.15:
+        tags.append(f"3日连涨 {ret3 * 100:.1f}%")
+    if vol_ratio is not None and vol_ratio > 3.5:
+        tags.append(f"爆量 {vol_ratio:.1f}x（防滞涨）")
+    return tags
+
+
+def _pre_breakout_list(panel, feat, l2: pd.DataFrame, ind_of: pd.Series, ind_snap: dict,
+                       names: dict, boards: pd.Series, score_s: pd.Series, day: str,
+                       excluded_syms: set[str], market: str, top_n: int = 12) -> list[dict]:
+    """临界蓄势池（已收缩到位、尚未突破、距 10 日箱顶 <= 2.5%）：
+    tools/short_term_research.py 8 年 A 股实证：配合次日盘中突破 box_hi10 条件单，样本内外 T+5 均胜过追高已突破 VCP（OOS T+5 +0.95% / 胜率 54% vs -0.22% / 37%）。"""
+    F = feat.f
+    if not {"atr_ratio", "bb_pct120", "range10_atr", "box_hi10", "box_lo10", "ma50", "dist_52w_high"} <= set(F):
+        return []
+    p_vcp = settings.cfg()["setups"]["vcp"]
+    c = F["close"].loc[day]
+    box_hi = F["box_hi10"].loc[day]
+    gap = (box_hi - c) / c.replace(0, np.nan)
+    m = (l2.loc[day].fillna(False)
+         & (F["atr_ratio"].loc[day] <= p_vcp["atr_ratio_max"])
+         & (F["bb_pct120"].loc[day] <= p_vcp["bb_pct_max"])
+         & (F["range10_atr"].loc[day] <= p_vcp["range10_atr_max"])
+         & (F["dist_52w_high"].loc[day] <= p_vcp["high52_dist_max"])
+         & (c > F["ma50"].loc[day])
+         & (c <= box_hi) & (gap >= 0.0) & (gap <= 0.025))
+    syms = [s for s in m.index[m.to_numpy()] if s not in excluded_syms]
+    if not syms:
+        return []
+    # 按综合分降序，同分优先离箱顶更近
+    syms.sort(key=lambda s: (-(float(score_s.get(s)) if pd.notna(score_s.get(s)) else 0.0), float(gap.get(s) or 1.0)))
+    rc = panel.raw["close"].loc[day]
+    ac = F["close"].loc[day]
+    out = []
+    for s in syms[:top_n]:
+        raw_c = float(rc[s])
+        adj_c = float(ac[s])
+        if not (raw_c > 0 and adj_c > 0):
+            continue
+        ratio = raw_c / adj_c                       # 复权箱顶还原为现价坐标，便于券商端直接挂条件单
+        bhi = float(box_hi[s]) * ratio
+        blo = float(F["box_lo10"].loc[day, s]) * ratio if pd.notna(F["box_lo10"].loc[day, s]) else None
+        atr_raw = float(F["atr14"].loc[day, s]) * ratio if pd.notna(F["atr14"].loc[day, s]) else None
+        board = boards.get(s)
+        tk = execution.tick(board, bhi)
+        trig = execution.snap(board, bhi + tk, "up") if execution.hk_lot(board) is not None else round(bhi + execution.TICK, 2)
+        # 短线结构紧止损：取 10 日箱底下方 1 tick 与 trigger - 1.5*ATR 较紧者，同时受 hard_stop_pct 限制
+        hard_pct = float(settings.cfg()["exits"].get("hard_stop_pct") or 0.10)
+        cand_stops = [trig * (1 - hard_pct)]
+        if blo and blo < trig:
+            cand_stops.append(blo - tk)
+        if atr_raw and atr_raw > 0:
+            cand_stops.append(trig - 1.5 * atr_raw)
+        stop_px = max(cand_stops)
+        if stop_px >= trig * 0.992:
+            stop_px = trig * 0.96
+        stop_px = execution.snap(board, stop_px, "down") if execution.hk_lot(board) is not None else round(stop_px, 2)
+        ind_name = ind_of.get(s) if len(ind_of) else None
+        isn = ind_snap.get(ind_name) or {}
+        out.append({
+            "symbol": s, "name": names.get(s, s), "board": board, "industry": ind_name,
+            "close": round(raw_c, 3 if market == "HK" and raw_c < 10 else 2),
+            "box_hi10": round(bhi, 3 if market == "HK" and bhi < 10 else 2),
+            "box_lo10": None if blo is None else round(blo, 3 if market == "HK" and blo < 10 else 2),
+            "trigger_price": trig, "stop_price": stop_px,
+            "gap_to_trigger": round(trig / raw_c - 1.0, 4),
+            "stop_dist_pct": round(1.0 - stop_px / trig, 4),
+            "score": None if pd.isna(score_s.get(s)) else round(float(score_s[s]), 1),
+            "vol_ratio": _f(F["vol_ratio"].loc[day, s]), "atr_pct": _f(F["atr_pct"].loc[day, s]),
+            "adv20": _f(F["amt_ma20"].loc[day, s]),
+            "ind_ret_1": isn.get("r1"), "ind_ret_5": isn.get("r5"), "ind_rank_5": isn.get("rank5"), "ind_n": isn.get("n_ind"),
+        })
+    return out
+
+
 def _run_scan(market: str, scan_date: str | None, persist: bool, include_preview: bool) -> dict:
     started = datetime.now().isoformat(timespec="seconds")
     cfg = settings.cfg()
@@ -419,24 +625,52 @@ def _run_scan(market: str, scan_date: str | None, persist: bool, include_preview
             else:
                 keep.append(s)
 
-        # ⑥ 打分
+        # ⑥ 打分 + 行业共振 + 临界蓄势池
         score = setups.score_frame(feat).loc[last]
         ind_of = ctx["industry"]
+        ind_snap = _industry_snapshot(feat, l2, ind_of, last)
+        sentiment = _short_term_sentiment(panel, l2, flags, feat, market, last)
+        pre_brk = _pre_breakout_list(panel, feat, l2, ind_of, ind_snap, ctx["names"], ctx["boards"], score, last,
+                                     held | bad | set(syms) | earn, market)
+        # 统计同行业今日共振只数（已突破 + 临界蓄势）
+        ind_sig_cnt: dict[str, int] = {}
+        for s in keep:
+            ik = ind_of.get(s) if len(ind_of) else None
+            if ik:
+                ind_sig_cnt[ik] = ind_sig_cnt.get(ik, 0) + 1
+        for pb in pre_brk:
+            ik = pb.get("industry")
+            if ik:
+                ind_sig_cnt[ik] = ind_sig_cnt.get(ik, 0) + 1
+        for pb in pre_brk:
+            pb["ind_sig_cnt"] = ind_sig_cnt.get(pb.get("industry") or "", 0)
+
         rows = []
         close_raw, high_raw = panel.raw["close"].loc[last], panel.raw["high"].loc[last]
+        t_pos = int(panel.dates.get_loc(last))
+        c_adj = F["close"]
         for s in keep:
             prim = int(primary.loc[last, s])
             tags = [setups.SETUP_LABEL[n] for i, n in enumerate(names_en) if bool(sigs[n].loc[last, s])]
+            ind_name = ind_of.get(s) if len(ind_of) else None
+            isn = ind_snap.get(ind_name) or {}
+            r1_v = _f(F["ret_1"].loc[last, s])
+            r3_v = _f(float(c_adj.iloc[t_pos][s] / c_adj.iloc[t_pos - 3][s] - 1.0)) if t_pos >= 3 and pd.notna(c_adj.iloc[t_pos - 3][s]) and c_adj.iloc[t_pos - 3][s] > 0 else None
+            vr_v = _f(F["vol_ratio"].loc[last, s])
             rows.append({
                 "symbol": s, "name": ctx["names"].get(s, s), "board": ctx["boards"].get(s),
-                "industry": ind_of.get(s) if len(ind_of) else None,
+                "industry": ind_name,
                 "setup": names_en[prim - 1], "setup_label": setups.SETUP_LABEL[names_en[prim - 1]], "all_setups": tags,
                 "score": None if pd.isna(score.get(s)) else float(score[s]),
                 "close": float(close_raw[s]), "high": float(high_raw[s]),
                 "atr14": float(F["atr14"].loc[last, s]), "atr_pct": float(F["atr_pct"].loc[last, s]),
-                "vol_ratio": _f(F["vol_ratio"].loc[last, s]), "close_pos": _f(F["close_pos"].loc[last, s]),
+                "vol_ratio": vr_v, "close_pos": _f(F["close_pos"].loc[last, s]),
+                "ret_1": r1_v, "ret_3": r3_v, "ret_5": _f(F["ret_5"].loc[last, s]) if "ret_5" in F else None,
                 "rps_20": _f(F["rps_20"].loc[last, s]), "rps_60": _f(F["rps_60"].loc[last, s]),
                 "ind_rps_20": _f(F["ind_rps_20"].loc[last, s]) if "ind_rps_20" in F else None,
+                "ind_ret_1": isn.get("r1"), "ind_ret_5": isn.get("r5"), "ind_rank_5": isn.get("rank5"), "ind_n": isn.get("n_ind"),
+                "ind_sig_cnt": ind_sig_cnt.get(ind_name or "", 0),
+                "warn_tags": _short_warn_tags(ctx["boards"].get(s), r1_v, r3_v, vr_v),
                 "rs_20": _f(F["rs_20"].loc[last, s]) if "rs_20" in F else None,
                 "ret_20": _f(F["ret_20"].loc[last, s]), "dist_52w_high": _f(F["dist_52w_high"].loc[last, s]),
                 "adv20": _f(F["amt_ma20"].loc[last, s]),
@@ -448,7 +682,8 @@ def _run_scan(market: str, scan_date: str | None, persist: bool, include_preview
                    "l2_exclusions": universe.l2_exclusion_stats(ctx["cond"]),
                    "by_setup": {n: int(sigs[n].loc[last].sum()) for n in names_en},
                    "earnings_data": market != "HK" and earn_info["failed"] == 0 and (earn_info["checked"] > 0 or not syms),
-                   "earnings_failed": earn_info["failed"]}
+                   "earnings_failed": earn_info["failed"],
+                   "sentiment": sentiment, "pre_breakout": pre_brk}
         if market == "HK":
             summary["earnings_skipped"] = True                     # 港股没有财报日历：没有排除「马上要发财报」的股票
 
@@ -494,9 +729,11 @@ def _run_scan(market: str, scan_date: str | None, persist: bool, include_preview
                                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
                                  (run_id, r["symbol"], r["setup"], r["score"], json.dumps(r["reasons"], ensure_ascii=False),
                                   r["trigger_price"], r["stop_price"], r["risk_amount"], r["shares"],
-                                  json.dumps({k: r[k] for k in ("name", "industry", "close", "atr14", "rps_20", "rps_60", "vol_ratio",
-                                                                 "fit", "skip_reason", "entry_ref", "setup_label", "board",
-                                                                 "stop_dist_pct", "risk_per_lot", "all_setups", "adv20", "atr_pct", "ind_rps_20")}, ensure_ascii=False)))
+                                  json.dumps({k: r.get(k) for k in ("name", "industry", "close", "atr14", "rps_20", "rps_60", "vol_ratio",
+                                                                    "fit", "skip_reason", "entry_ref", "setup_label", "board",
+                                                                    "stop_dist_pct", "risk_per_lot", "all_setups", "adv20", "atr_pct", "ind_rps_20",
+                                                                    "ret_1", "ret_3", "ret_5", "ind_ret_1", "ind_ret_5", "ind_rank_5", "ind_n",
+                                                                    "ind_sig_cnt", "warn_tags")}, ensure_ascii=False)))
             pn = summary.get("panic") or {}
             if official and pn.get("active"):
                 conn.execute("DELETE FROM panic_picks WHERE date=? AND ret_1d IS NULL AND filled IS NULL", (day,))

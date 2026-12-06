@@ -33,9 +33,46 @@ export function planCard(s, onSaved) {
           const v = +eq; if (!(v >= 1000)) { toast(`请输入资金（${cur}），至少 1000`, 'bad'); return; }
           try { await put('/account', { equity: v, cash: v, risk_per_trade: acct.risk_per_trade ?? 0.0075 }); toast('已保存', 'ok'); onSaved?.(); } catch (e) { toast(e.message, 'bad'); }
         } }, '保存并计算'), h('span', { class: 'tiny muted' }, HK ? ' 每笔最多亏 = 资金 × 0.75%（100 万 = 7,500 港元）' : ' 每笔最多亏 = 资金 × 0.75%（10 万 = 750 元）'));
+  const refPx = s.entry_ref ?? s.close;
+  const stopPx = s.stop_price;
+  const calcOut = h('span', { class: 'small num' }, '填入 9:25 实际开盘价，立即算出精确股数与盈亏比');
+  function calcLive(raw) {
+    const px = +raw;
+    if (!raw || !(px > 0) || !stopPx) { calcOut.className = 'small num muted'; calcOut.textContent = '填入 9:25 实际开盘价，立即算出精确股数与盈亏比'; return; }
+    const gap = refPx ? (px / refPx - 1) : 0;
+    if (px <= stopPx) {
+      calcOut.className = 'small num'; calcOut.style.color = 'var(--danger)';
+      calcOut.textContent = `低开 ${fmtPct(gap, 1)}，已低于止损价 ${fmtPrice(stopPx)} → 放弃不买`; return;
+    }
+    const dist = (px - stopPx) / px;
+    const tpPct = s.take_profit_pct || 0;
+    const rr = tpPct > 0 ? (px * tpPct) / (px - stopPx) : null;
+    if (!o || !o.risk_budget) {
+      calcOut.style.color = ''; calcOut.className = 'small num';
+      calcOut.textContent = `较昨收 ${fmtPct(gap, 1)} · 止损距离 ${(dist * 100).toFixed(1)}%` + (rr ? ` · 止盈 ${fmtPrice(px * (1 + tpPct))}（盈亏比 ${rr.toFixed(2)}:1）` : '');
+      return;
+    }
+    const lot = HK ? (s.lot || 1) : state.market === 'US' ? 1 : /^sh\.688|^688/.test(s.symbol || '') ? 200 : 100;
+    const rawSh = Math.floor(o.risk_budget / (px - stopPx));
+    const rounded = lot === 1 ? rawSh : lot === 200 ? (rawSh >= 200 ? rawSh : 0) : Math.floor(rawSh / lot) * lot;
+    const sh = Math.min(o.planned_shares || rounded, rounded);
+    if (sh < lot) {
+      calcOut.className = 'small num'; calcOut.style.color = 'var(--danger)';
+      calcOut.textContent = `高开 ${fmtPct(gap, 1)}，止损距离 ${(dist * 100).toFixed(1)}%，连一手风险都超预算 → 放弃不买`;
+      return;
+    }
+    calcOut.style.color = 'var(--accent)'; calcOut.className = 'small num';
+    const cost = sh * px, loss = sh * (px - stopPx);
+    calcOut.textContent = `较昨收 ${fmtPct(gap, 1)} → 应买 ${sh} 股（约 ${money(cost)}）· 止损距 ${(dist * 100).toFixed(1)}% · 最多亏 ${money(loss)}` + (rr ? ` · 盈亏比 ${rr.toFixed(2)}:1` : '');
+  }
+  const liveCalc = h('div', { class: 'live-calc mt-s' },
+    h('b', { class: 'small' }, '9:25 竞价算仓'),
+    h('input', { type: 'number', step: 'any', placeholder: refPx ? `如 ${fmtPrice(refPx)}` : '输入开盘价', style: 'width:116px', oninput: e => calcLive(e.target.value) }),
+    calcOut);
+
   return h('div', { class: 'card plan-card mt' },
     h('div', { class: 'card-title' }, h('h3', {}, `明天怎么操作（${s.scan_date || '最新清单'} 收盘生成）`), h('span', { class: 'hint' }, `参考价 ${fmtPrice(s.entry_ref ?? s.close)}（信号日收盘）`)),
-    h('div', { class: 'op-line' }, head, tp), acctBox, lotLine,
+    h('div', { class: 'op-line' }, head, tp), acctBox, lotLine, liveCalc,
     h('div', { class: 'tbl-wrap mt-s' }, h('table', { class: 'mini plan' },
       h('thead', {}, h('tr', {}, ['明天开盘', '开盘价', '怎么做', '买多少', '约花', '碰到止损最多亏'].map((t, i) => h('th', { class: i >= 3 ? 'r' : '' }, t)))),
       h('tbody', {}, rows))),

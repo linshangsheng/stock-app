@@ -16,13 +16,19 @@ import { loadHkOverview, hkBrief, hkActs } from './hk.js';
 const REGIME = { NORMAL: ['正常', '正常开仓'], CAUTION: ['谨慎', '仓位上限减半，只做最强候选'], DEFENSIVE: ['防守', '不开新仓'], UNKNOWN: ['未知', '基准数据缺失，按谨慎处理'] };
 const SETUP_ORDER = ['oversold', 'vcp', 'breakout', 'pullback'];
 const SETUP_LABEL = { breakout: '突破', pullback: '回踩', vcp: '波动收缩突破', oversold: '强势超跌' };
+const FILTER_PRESETS = [
+  { name: '临界蓄势待突破', tip: '8年IS/OOS验证：距10日箱顶≤2.5%，次日盘中突破条件单', cond: { near_box10: true, above_ma50: true, max_dist_52w_high: '25', max_atr_pct: '5', sort: 'box_gap' } },
+  { name: '大阳后缩量低吸', tip: '近5日出现过≥7%强阳，今日缩量回踩贴近均线', cond: { had_big_yang_5d: true, max_vol_ratio: '0.85', above_ma20: true, max_ret1: '3', min_ret1: '-3', sort: 'bias_ma5' } },
+  { name: '温和放量突破', tip: '突破20日高点 + 量比1.3~3.5防爆天量 + 单日≤6%防追高', cond: { breakout20: true, min_vol_ratio: '1.3', max_vol_ratio: '3.5', max_ret1: '6', above_ma50: true, sort: 'lowrisk' } },
+  { name: '低波慢牛底仓', tip: '站上MA50且多头排列，按低换手+低波动排序', cond: { above_ma50: true, ma20_gt_ma50: true, max_dist_52w_high: '25', sort: 'lowrisk' } },
+];
 
 export const screener = {
   layout: 'split',
   async mount(ctx) {
     const HK = state.market === 'HK';      // 港股和 A 股 / 美股是同一个页面（左边清单、右边概览 / 个股详情），只是港股没有的东西不显示、港股特有的东西加上
     const cur = HK ? '港元' : state.market === 'US' ? '美元' : '元';
-    const S = { tab: ctx.openTab || 'list', data: null, preview: false, sel: null };      // ctx.openTab：从别处（如旧的 #/news 链接）指定要打开的标签
+    const S = { tab: ctx.openTab || 'list', data: null, preview: false, sel: null, navSyms: [], filterItems: [] };      // ctx.openTab：从别处（如旧的 #/news 链接）指定要打开的标签
     ctx.openTab = null;      // 默认先看「个股观察」（A 股美股一样）：这样右侧一直是「市场概览」，不会一打开就被低风险组合的回测证据顶掉
     const el = ctx.listEl;
     const gen = ctx.gen;
@@ -262,17 +268,21 @@ export const screener = {
         `这是 ${run.scan_date} 收盘的清单，有效期至 ${run.valid_until || '下一交易日'} 开盘前——该交易日已过，仅作记录，不再作为可执行清单。`));
       const cands = d.candidates || [];
       const sum = run.summary || {};
+      const preList = run.official && !run.is_stale ? (sum.pre_breakout || []) : [];
+      S.navSyms = [...cands.map(c => c.symbol), ...preList.map(p => p.symbol)];
+      if (sum.sentiment) el.append(sentimentBar(sum.sentiment));
       if (run.regime?.new_positions_allowed === false) {
         el.append(h('div', { class: 'alert bad', style: 'margin:10px 16px' }, h('b', {}, '市场环境：防守。'), ` 不开新仓（本次共有 ${sum.suppressed_by_regime ?? 0} 个形态信号被闸门挡下）。`));
       }
-      if (!cands.length) {
+      if (!cands.length && !preList.length) {
         el.append(h('div', { class: 'empty' }, h('div', { class: 'big' }, '今日没有符合条件的候选'),
           h('div', {}, `交易池 ${sum.universe_l2 ?? '—'} 只，形态信号 ${sum.signals_today ?? 0} 个，风险剔除后 ${sum.n_after_exclusion ?? 0} 个。`), funnelNote(sum)),
           HK ? evidenceNoteHK() : evidenceNote(sum, S.fp?.allocation));
         return;
       }
-      el.append(accountBox(d), h('div', { class: 'small muted', style: 'padding:8px 16px' },
-        `交易池 ${sum.universe_l2} 只 → 形态信号 ${sum.signals_today} → 风险剔除后 ${sum.n_after_exclusion} → 入选 ${cands.length}`));
+      el.append(accountBox(d), h('div', { class: 'row between wrap small muted', style: 'padding:6px 16px' },
+        h('span', {}, `交易池 ${sum.universe_l2} 只 → 突破 ${cands.length} 只` + (preList.length ? ` · 临界蓄势 ${preList.length} 只` : '')),
+        h('span', { class: 'kbd-tip' }, '快捷键：↑/↓ 翻图' + (HK ? '' : ' · S 自选'))));
       el.append(HK ? evidenceNoteHK() : evidenceNote(sum, S.fp?.allocation));
       const groups = {};
       for (const c of cands) (groups[c.setup] ||= []).push(c);
@@ -280,7 +290,65 @@ export const screener = {
         el.append(h('div', { class: 'group-h' }, h('span', {}, SETUP_LABEL[g]), h('span', {}, groups[g].length + ' 只')));
         for (const c of groups[g]) el.append(candRow(c));
       }
+      if (preList.length) {
+        const copyPre = () => copyText('代码\t名称\t箱顶触发价\t短线止损\t建议股数\n' +
+          preList.map(p => `${code(p.symbol)}\t${p.name}\t${fmtPrice(p.trigger_price)}\t${fmtPrice(p.stop_price)}\t${p.shares != null ? p.shares + '股' : '—'}`).join('\n'));
+        el.append(h('div', { class: 'group-h' },
+          h('span', {}, '临界蓄势 · 次日突破条件单 ', h('span', { class: 'badge ok', title: '8年A股IS/OOS实证：盘中突破10日箱顶条件单在2023~2026样本外 T+5 平均+0.95%/胜率54%，优于追高次日开盘' }, '实证优')),
+          h('span', { class: 'row', style: 'gap:6px' }, h('span', {}, preList.length + ' 只'),
+            h('button', { class: 'btn sm ghost', onclick: copyPre }, '复制条件单'))));
+        for (const pb of preList) el.append(preBreakoutRow(pb));
+      }
       el.append(funnelNote(sum));
+    }
+
+    function sentimentBar(st) {
+      const isCN = state.market === 'CN';
+      const tone = st.tone || 'flat';
+      const pillCls = tone === 'bad' ? 'bad' : tone === 'warn' ? 'warn' : tone === 'ok' ? 'ok' : 'gray';
+      const items = isCN
+        ? [
+          `涨停 ${st.limit_up ?? 0} / 跌停 ${st.limit_down ?? 0}`,
+          st.broken_rate != null ? `炸板 ${(st.broken_rate * 100).toFixed(0)}%` : null,
+          st.prev_lu_close != null ? `昨涨停溢价 ${fmtPct(st.prev_lu_close, 1)}` : null,
+          st.max_streak ? `最高 ${st.max_streak} 连板` : null,
+          st.amt_ratio_5d ? `量能 ${st.amt_ratio_5d.toFixed(2)}x` : null,
+        ].filter(Boolean)
+        : [
+          `大涨(≥7%) ${st.limit_up ?? 0} / 大跌 ${st.limit_down ?? 0}`,
+          st.adv_ratio != null ? `上涨占比 ${(st.adv_ratio * 100).toFixed(0)}%` : null,
+          st.amt_ratio_5d ? `量能 ${st.amt_ratio_5d.toFixed(2)}x` : null,
+        ].filter(Boolean);
+      return h('div', { class: `sent-bar sent-${tone}` },
+        h('div', { class: 'row between wrap', style: 'gap:6px' },
+          h('span', { class: 'row', style: 'gap:6px' }, h('b', { class: 'small' }, '短线情绪'), h('span', { class: 'badge ' + pillCls }, st.phase || '—')),
+          h('span', { class: 'small num muted' }, items.join(' · '))),
+        st.note ? h('div', { class: 'tiny muted', style: 'margin-top:3px' }, st.note) : null);
+    }
+
+    function preBreakoutRow(pb) {
+      return h('button', { class: 'list-item' + (S.sel === pb.symbol ? ' sel' : ''), dataset: { symbol: pb.symbol },
+        onclick: () => selectSym(pb.symbol) },
+        h('div', { class: 't1' },
+          h('span', { class: 'name' }, pb.name), h('span', { class: 'code num' }, code(pb.symbol)),
+          pb.watched ? h('span', { class: 'badge' }, '★') : null,
+          pb.ind_sig_cnt >= 2 ? h('span', { class: 'badge accent', title: `所属行业「${pb.industry}」今日共有 ${pb.ind_sig_cnt} 只突破/蓄势共振` }, `共振×${pb.ind_sig_cnt}`) : null,
+          h('span', { class: 'grow' }), h('span', { class: 'badge ok num' }, `距箱顶 +${((pb.gap_to_trigger || 0) * 100).toFixed(1)}%`)),
+        h('div', { class: 'row wrap gap-s', style: 'margin-top:3px' },
+          pb.industry ? h('span', { class: 'tag gray' }, pb.industry + (pb.ind_ret_5 != null ? ` 5日${fmtPct(pb.ind_ret_5, 1)}` : '')) : null,
+          pb.vol_ratio != null ? h('span', { class: 'tag' }, `量比 ${pb.vol_ratio.toFixed(1)}`) : null,
+          pb.atr_pct != null ? h('span', { class: 'tag' }, `ATR ${(pb.atr_pct * 100).toFixed(1)}%`) : null),
+        h('div', { class: 't2 num' },
+          h('span', { title: '券商条件单：次日盘中价格 ≥ 触发价才买入，没突破不买' }, '箱顶触发 ', h('b', {}, fmtPrice(pb.trigger_price))),
+          h('span', {}, '紧止损 ', h('b', {}, fmtPrice(pb.stop_price)), `（-${((pb.stop_dist_pct || 0) * 100).toFixed(1)}%）`),
+          pb.shares != null ? h('span', {}, `建议 ${pb.shares} 股`) : null));
+    }
+
+    function selectSym(sym) {
+      S.sel = sym;
+      [...el.querySelectorAll('.list-item, tr[data-symbol]')].forEach(x => x.classList.toggle('sel', x.dataset.symbol === sym));
+      el.querySelector(`[data-symbol="${CSS.escape(sym)}"]`)?.scrollIntoView({ block: 'nearest' });
+      showDetail(ctx, sym);
     }
 
     // 买法（取自当次扫描的配置）：next_open = 次日开盘直接买（默认，回测按此验证）；stop_entry = 价格 ≥ 触发价才买（条件单）
@@ -288,12 +356,16 @@ export const screener = {
 
     function candRow(c) {
       const row = h('button', { class: 'list-item' + (c.fit === false ? ' dim' : '') + (S.sel === c.symbol ? ' sel' : ''), dataset: { symbol: c.symbol },
-        onclick: () => { S.sel = c.symbol; [...el.querySelectorAll('.list-item')].forEach(x => x.classList.toggle('sel', x.dataset.symbol === c.symbol)); showDetail(ctx, c.symbol); } },
+        onclick: () => selectSym(c.symbol) },
         h('div', { class: 't1' },
           h('span', { class: 'name' }, c.name), h('span', { class: 'code num' }, code(c.symbol)),
           c.held ? h('span', { class: 'badge accent' }, '持仓中') : null, c.watched ? h('span', { class: 'badge' }, '★') : null,
+          c.ind_sig_cnt >= 2 ? h('span', { class: 'badge accent', title: `同行业「${c.industry}」今日共有 ${c.ind_sig_cnt} 只突破/蓄势共振` }, `共振×${c.ind_sig_cnt}`) : null,
           h('span', { class: 'grow' }), h('span', { class: 'score' }, fmtNum(c.score, 0))),
-        h('div', { class: 'row wrap gap-s', style: 'margin-top:3px' }, (c.reasons || []).slice(1).map(r => h('span', { class: 'tag' }, r))),
+        h('div', { class: 'row wrap gap-s', style: 'margin-top:3px' },
+          c.industry ? h('span', { class: 'tag gray' }, c.industry + (c.ind_ret_5 != null ? ` 5日${fmtPct(c.ind_ret_5, 1)}` : '') + (c.ind_rank_5 ? ` (#${c.ind_rank_5})` : '')) : null,
+          ...(c.reasons || []).slice(1).map(r => h('span', { class: 'tag' }, r)),
+          ...(c.warn_tags || []).map(w => h('span', { class: 'tag warn-tag' }, '⚠ ' + w))),
         h('div', { class: 't2 num' },
           nextOpen() ? h('span', { title: '默认买法：下一个交易日开盘买入。参考价 = 信号日收盘价，用来算止损距离和股数' }, '次日开盘买 · 参考 ', h('b', {}, fmtPrice(c.entry_ref ?? c.close)))
             : h('span', { title: '条件单：下一个交易日价格 ≥ 触发价才买入，当天没触发就作废' }, '触发 ', h('b', {}, fmtPrice(c.trigger_price))),
@@ -488,30 +560,83 @@ export const screener = {
     }
 
     async function renderFilter() {
-      const F = S.filter ||= { min_rps20: '', min_vol_ratio: '', max_atr_pct: '', above_ma50: true, ma20_gt_ma50: false, breakout20: false, max_dist_52w_high: '', min_amount_wan: '', sort: 'lowrisk' };
-      const num = (k, label, ph) => h('label', { class: 'f' }, label, h('input', { type: 'number', step: 'any', placeholder: ph || '', value: F[k], oninput: e => { F[k] = e.target.value; } }));
+      const baseF = () => ({ min_rps20: '', min_vol_ratio: '', max_vol_ratio: '', max_atr_pct: '', min_ret1: '', max_ret1: '', min_ret5: '', max_ret5: '',
+        min_turnover: '', max_turnover: '', max_bias_ma5: '', max_rsi14: '', max_dist_52w_high: '', min_amount_wan: '', industry: '',
+        above_ma20: false, above_ma50: true, ma20_gt_ma50: false, breakout20: false, near_box10: false, had_big_yang_5d: false, sort: 'lowrisk' });
+      const F = S.filter ||= baseF();
+      const num = (k, label, ph) => h('label', { class: 'f' }, label, h('input', { type: 'number', step: 'any', placeholder: ph || '', value: F[k] ?? '', oninput: e => { F[k] = e.target.value; } }));
       const chk = (k, label) => h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: F[k] ? true : null, onchange: e => { F[k] = e.target.checked; } }), label);
+      const userPresets = () => prefs.get('filterPresets', []);
+      const applyPreset = cond => { Object.assign(F, baseF(), cond); render(); };
+      const savePreset = () => {
+        const name = prompt('给当前短线筛选方案起个名字：');
+        if (!name || !name.trim()) return;
+        const list = userPresets().filter(x => x.name !== name.trim());
+        list.unshift({ name: name.trim(), cond: { ...F } });
+        prefs.set('filterPresets', list.slice(0, 12));
+        toast('方案已保存', 'ok'); render();
+      };
+      const indSel = h('select', { onchange: e => { F.industry = e.target.value; } },
+        [['', '全部行业'], ...(S.industries || []).map(x => [x, x])].map(([v, l]) => h('option', { value: v, selected: F.industry === v ? true : null }, l)));
       const out = h('div', {});
+      const presetBar = h('div', { class: 'preset-bar' },
+        ...FILTER_PRESETS.map(p => h('button', { class: 'btn sm', title: p.tip, onclick: () => { applyPreset(p.cond); } }, p.name)),
+        ...userPresets().map(p => h('span', { class: 'row', style: 'gap:2px' },
+          h('button', { class: 'btn sm ghost', onclick: () => applyPreset(p.cond) }, '★ ' + p.name),
+          h('button', { class: 'btn sm ghost danger', title: '删除方案', onclick: () => { prefs.set('filterPresets', userPresets().filter(x => x.name !== p.name)); render(); } }, '×'))));
       el.append(h('div', { style: 'padding:12px 16px' },
-        h('p', { class: 'hint' }, '漏斗之外的手动补充：按第三章指标自定义组合筛选（当前交易池 L2）。'),
-        h('div', { class: 'alert warn small mb-s' }, h('b', {}, '先看证据：'), 'A 股横截面检验（约 1000 只 × 6 年，样本内外一致）里，近期涨得多（RPS、20 日涨幅高）、换手高、波动大的股票，之后平均反而更弱；冷门、平稳的股票更强。所以默认按「低换手 + 低波动」排序，不再默认要求 RPS20 ≥ 80。'),
-        h('div', { class: 'grid c2' }, num('min_rps20', 'RPS20 ≥'), num('min_vol_ratio', '量比 ≥'), num('max_atr_pct', 'ATR% ≤（百分数）'), num('max_dist_52w_high', '距52周高 ≤（%）'), num('min_amount_wan', '20日均成交额 ≥（万元）'),
-          h('label', { class: 'f' }, '排序', h('select', { onchange: e => { F.sort = e.target.value; } }, [['lowrisk', '低换手 + 低波动（推荐）'], ['rps_20', 'RPS20'], ['rps_60', 'RPS60'], ['vol_ratio', '量比'], ['ret_20', '20日涨幅']].map(([v, l]) => h('option', { value: v, selected: F.sort === v ? true : null }, l))))),
-        h('div', { class: 'row wrap mt-s' }, chk('above_ma50', '收盘 > MA50'), chk('ma20_gt_ma50', 'MA20 > MA50'), chk('breakout20', '突破 20 日高点')),
-        h('div', { class: 'row mt' }, h('button', { class: 'btn primary', onclick: run }, '筛选')), out));
+        h('div', { class: 'row between wrap' }, h('b', { class: 'small' }, '短线快捷模板'), h('span', { class: 'kbd-tip' }, '↑/↓ 翻图 · S 自选')),
+        presetBar,
+        h('div', { class: 'grid c2 mt-s' },
+          num('min_ret1', '当日涨幅 ≥（%）'), num('max_ret1', '当日涨幅 ≤（%，防追高）'),
+          num('min_ret5', '5日涨幅 ≥（%）'), num('max_ret5', '5日涨幅 ≤（%）'),
+          num('min_vol_ratio', '量比 ≥'), num('max_vol_ratio', '量比 ≤（防爆量/缩量）'),
+          num('min_turnover', '换手率 ≥（%）'), num('max_turnover', '换手率 ≤（%）'),
+          num('max_bias_ma5', '距MA5乖离 ≤（%）'), num('max_atr_pct', 'ATR% ≤（%）'),
+          num('min_rps20', 'RPS20 ≥'), num('max_rsi14', 'RSI14 ≤'),
+          num('max_dist_52w_high', '距52周高 ≤（%）'), num('min_amount_wan', '20日均额 ≥（万元）'),
+          h('label', { class: 'f' }, '所属行业', indSel),
+          h('label', { class: 'f' }, '排序方式', h('select', { onchange: e => { F.sort = e.target.value; } }, [
+            ['lowrisk', '低换手 + 低波动（推荐）'], ['box_gap', '距10日箱顶最近（蓄势）'], ['bias_ma5', '贴近MA5优先（低吸）'],
+            ['ret_1', '当日涨幅'], ['ret_5', '5日涨幅'], ['vol_ratio', '量比'], ['rps_20', 'RPS20'], ['ret_20', '20日涨幅'],
+          ].map(([v, l]) => h('option', { value: v, selected: F.sort === v ? true : null }, l))))),
+        h('div', { class: 'row wrap mt-s', style: 'gap:10px' },
+          chk('near_box10', '临界蓄势（距10日箱顶≤2.5%）'), chk('had_big_yang_5d', '近5日有强阳（≥7%）'),
+          chk('above_ma20', '收盘 > MA20'), chk('above_ma50', '收盘 > MA50'), chk('ma20_gt_ma50', 'MA20 > MA50'), chk('breakout20', '突破20日高点')),
+        h('div', { class: 'row wrap mt', style: 'gap:8px' },
+          h('button', { class: 'btn primary', onclick: run }, '筛选'),
+          h('button', { class: 'btn sm', onclick: savePreset }, '保存方案'),
+          h('button', { class: 'btn sm ghost', onclick: () => { S.filter = baseF(); render(); } }, '重置')), out));
       async function run() {
         clear(out); out.append(h('div', { class: 'empty' }, h('span', { class: 'spinner' })));
         try {
           const r = await post('/analysis', { conditions: F, sort: F.sort, limit: 120 });
+          if (r.industries?.length && !S.industries?.length) {
+            S.industries = r.industries;
+            indSel.replaceChildren(...[['', '全部行业'], ...S.industries.map(x => [x, x])].map(([v, l]) => h('option', { value: v, selected: F.industry === v ? true : null }, l)));
+          }
+          S.filterItems = r.items || [];
+          S.navSyms = S.filterItems.map(it => it.symbol);
           clear(out);
-          out.append(h('p', { class: 'hint mt' }, `交易池 ${r.universe} 只，命中 ${r.total} 只${r.total > r.items.length ? `（显示前 ${r.items.length}）` : ''}　· 数据 ${r.date}`),
-            h('div', { class: 'tbl-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['名称', '收盘', '20日', 'RPS20', '量比', 'ATR%'].map((t, i) => h('th', { class: i ? 'r' : '' }, t)))),
-              h('tbody', {}, r.items.map(it => h('tr', { style: 'cursor:pointer', onclick: () => showDetail(ctx, it.symbol) },
-                h('td', {}, it.name, h('span', { class: 'muted small num' }, ' ' + code(it.symbol))), h('td', { class: 'num' }, fmtPrice(it.close)),
-                h('td', { class: 'num ' + dirClass(it.ret_20) }, fmtPct(it.ret_20, 1)), h('td', { class: 'num' }, fmtNum(it.rps_20, 0)),
-                h('td', { class: 'num' }, fmtNum(it.vol_ratio, 2)), h('td', { class: 'num' }, fmtPct(it.atr_pct, 1, false))))))));
+          out.append(h('div', { class: 'row between wrap mt', style: 'gap:6px' },
+            h('span', { class: 'hint' }, `交易池 ${r.universe} 只，命中 ${r.total} 只${r.total > r.items.length ? `（显示前 ${r.items.length}）` : ''} · ${r.date}`),
+            r.items.length ? h('button', { class: 'btn sm', onclick: async () => {
+              const add = r.items.slice(0, 30).filter(x => !ctx.watchSet.has(x.symbol)).map(x => ({ symbol: x.symbol }));
+              if (!add.length) return toast('前 30 只均已在自选');
+              await put('/watchlist', { add }); await ctx.reloadWatch(); toast(`已批量加入 ${add.length} 只到自选`, 'ok');
+            } }, `批量加自选（前${Math.min(30, r.items.length)}）`) : null),
+            h('div', { class: 'tbl-wrap mt-s' }, h('table', {}, h('thead', {}, h('tr', {}, ['名称', '现价', '当日', '5日', '量比', '换手', '距箱顶'].map((t, i) => h('th', { class: i ? 'r' : '' }, t)))),
+              h('tbody', {}, r.items.map(it => h('tr', { class: S.sel === it.symbol ? 'sel' : '', dataset: { symbol: it.symbol }, style: 'cursor:pointer', onclick: () => selectSym(it.symbol) },
+                h('td', {}, it.name, h('span', { class: 'muted small num' }, ' ' + code(it.symbol))),
+                h('td', { class: 'num' }, fmtPrice(it.close)),
+                h('td', { class: 'num ' + dirClass(it.ret_1) }, fmtPct(it.ret_1, 1)),
+                h('td', { class: 'num ' + dirClass(it.ret_5) }, fmtPct(it.ret_5, 1)),
+                h('td', { class: 'num' }, fmtNum(it.vol_ratio, 1)),
+                h('td', { class: 'num' }, it.turnover != null ? it.turnover.toFixed(1) + '%' : '—'),
+                h('td', { class: 'num' }, it.box_gap != null && it.box_gap >= 0 ? `+${(it.box_gap * 100).toFixed(1)}%` : '已破')))))));
         } catch (e) { clear(out); out.append(h('div', { class: 'alert bad mt' }, e.message)); }
       }
+      if (S.filterItems?.length && S.tab === 'filter') S.navSyms = S.filterItems.map(it => it.symbol);
     }
 
     async function renderHistory() {
@@ -539,10 +664,35 @@ export const screener = {
       ctx.pollJobs?.();
     }
 
+    const onKey = async e => {
+      if (!alive() || !document.body.contains(el)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
+      if (S.tab !== 'list' && S.tab !== 'filter') return;
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && S.navSyms.length) {
+        e.preventDefault();
+        const i = S.navSyms.indexOf(S.sel);
+        const nxt = i < 0 ? 0 : (i + (e.key === 'ArrowDown' ? 1 : -1) + S.navSyms.length) % S.navSyms.length;
+        selectSym(S.navSyms[nxt]);
+      } else if ((e.key === 's' || e.key === 'S') && S.sel && !HK) {
+        e.preventDefault();
+        const watched = ctx.watchSet.has(S.sel);
+        try {
+          await put('/watchlist', watched ? { remove: [S.sel] } : { add: [{ symbol: S.sel }] });
+          await ctx.reloadWatch();
+          toast(watched ? `已移出自选 ${code(S.sel)}` : `已加入自选 ${code(S.sel)}`, 'ok');
+        } catch (err) { toast(err.message, 'bad'); }
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    this._offKey = () => document.removeEventListener('keydown', onKey);
+
     await load();
     if (!ctx.currentSymbol) showRight();
     ctx.onEnter = load;
   },
+  cleanup() { this._offKey?.(); this._offKey = null; },
 };
 
 function kvEl(k, v, cls = '') { return h('div', { class: 'kv' }, h('span', { class: 'k' }, k), h('span', { class: 'v num ' + cls }, v)); }

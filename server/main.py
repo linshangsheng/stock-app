@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import APP_NAME, AUTHOR, COPYRIGHT, EMAIL, LICENSE, __version__
-from . import accounts, upgrade, backup, backtest, daily_view, data_health, memtrim, pinyin_search, restart, risk_view, datasource_events as ev_mod, db, ingest, markets, features as feats, market_calendar as mc, portfolio, quality, scanner, settings, \
+from . import accounts, upgrade, backup, backtest, daily_view, data_health, execution, memtrim, pinyin_search, restart, risk_view, datasource_events as ev_mod, db, ingest, markets, features as feats, market_calendar as mc, portfolio, quality, scanner, settings, \
     selection, setups, throttle, universe
 from .datasource_cn import get_source
 from .jobs import manager
@@ -544,7 +544,7 @@ def _scan_ctx(market: str):
 
 @app.post("/api/analysis")
 def analysis(body: dict = Body(default={}), market: str = "CN"):
-    """综合分析 / 条件筛选：按第三章指标自定义组合筛选（RPS、成交量、波动率、趋势等），作为漏斗之外的手动补充。"""
+    """综合分析 / 条件筛选：按第三章指标与短线高频维度自定义组合筛选（当前交易池 L2），作为漏斗之外的手动补充。"""
     market = _need_cn(market)
     ctx, day = _scan_ctx(market)
     if not ctx:
@@ -554,34 +554,84 @@ def analysis(body: dict = Body(default={}), market: str = "CN"):
     row = lambda k: F[k].loc[last]  # noqa: E731
     m = l2.loc[last].copy()
     cond = body.get("conditions", {})
+
+    close_s = F["close"].loc[last]
+    ma5_s = F["ma5"].loc[last] if "ma5" in F else pd.Series(np.nan, index=close_s.index)
+    ma20_s = F["ma20"].loc[last] if "ma20" in F else pd.Series(np.nan, index=close_s.index)
+    bias_ma5 = (close_s / ma5_s.replace(0, np.nan) - 1.0)
+    bias_ma20 = (close_s / ma20_s.replace(0, np.nan) - 1.0)
+    turnover_s = ctx["panel"].turnover.loc[last] if hasattr(ctx["panel"], "turnover") else pd.Series(np.nan, index=close_s.index)
+    box_hi_s = F["box_hi10"].loc[last] if "box_hi10" in F else pd.Series(np.nan, index=close_s.index)
+    box_gap = (box_hi_s - close_s) / close_s.replace(0, np.nan)
+    # 近 5 日出现过强阳（单日涨幅 >= 7%），不含当日
+    ret1_df = F["ret_1"]
+    had_yang_5d = (ret1_df >= 0.07).rolling(5, min_periods=1).max().shift(1).loc[last].fillna(0) > 0
+    ind_of = ctx["industry"]
+    ind_snap = scanner._industry_snapshot(ctx["feat"], l2, ind_of, last)
+
     def need(name, fn):
         nonlocal m
         if name in cond and cond[name] not in (None, "", False):
             m &= fn(cond[name]).fillna(False)
+
     need("min_rps20", lambda v: row("rps_20") >= float(v))
     need("min_rps60", lambda v: row("rps_60") >= float(v))
     need("min_vol_ratio", lambda v: row("vol_ratio") >= float(v))
+    need("max_vol_ratio", lambda v: row("vol_ratio") <= float(v))
     need("max_atr_pct", lambda v: row("atr_pct") <= float(v) / 100)
     need("min_ret20", lambda v: row("ret_20") >= float(v) / 100)
+    need("min_ret1", lambda v: row("ret_1") >= float(v) / 100)
+    need("max_ret1", lambda v: row("ret_1") <= float(v) / 100)
+    need("min_ret5", lambda v: row("ret_5") >= float(v) / 100)
+    need("max_ret5", lambda v: row("ret_5") <= float(v) / 100)
+    need("min_turnover", lambda v: turnover_s >= float(v))
+    need("max_turnover", lambda v: turnover_s <= float(v))
+    need("min_bias_ma5", lambda v: bias_ma5 >= float(v) / 100)
+    need("max_bias_ma5", lambda v: bias_ma5 <= float(v) / 100)
+    need("max_bias_ma20", lambda v: bias_ma20 <= float(v) / 100)
+    need("max_rsi14", lambda v: row("rsi14") <= float(v))
     need("max_dist_52w_high", lambda v: row("dist_52w_high") <= float(v) / 100)
+    need("above_ma20", lambda v: row("close_ma20") > 1)
     need("above_ma50", lambda v: row("close_ma50") > 1)
     need("above_ma200", lambda v: row("close_ma200") > 1)
     need("ma20_gt_ma50", lambda v: row("ma20_ma50") > 1)
-    need("breakout20", lambda v: F["close"].loc[last] > F["hh20"].loc[last])
+    need("breakout20", lambda v: close_s > F["hh20"].loc[last])
+    need("near_box10", lambda v: (close_s <= box_hi_s) & (box_gap >= 0.0) & (box_gap <= 0.025))
+    need("had_big_yang_5d", lambda v: had_yang_5d)
     need("min_amount_wan", lambda v: row("amt_ma20") >= float(v) * 1e4)
+    if cond.get("industry") and len(ind_of):
+        want_ind = str(cond["industry"]).strip()
+        m &= (ind_of.reindex(m.index) == want_ind).fillna(False)
+
     sort = body.get("sort", "lowrisk")
+    asc = False
     if sort == "lowrisk":                                   # 低换手 + 低波动（与候选排序同一口径）
         key = setups.score_frame(ctx["feat"], method="lowrisk").loc[last]
+    elif sort == "box_gap":                                 # 距 10 日箱顶由近到远（蓄势突破优先）
+        key = box_gap.where(box_gap >= 0)
+        asc = True
+    elif sort == "bias_ma5":
+        key = bias_ma5.abs()
+        asc = True
     else:
         key = row(sort if sort in F else "rps_20")
-    syms = key[m].sort_values(ascending=False).head(int(body.get("limit", 200))).index
+    syms = key[m].sort_values(ascending=asc, na_position="last").head(int(body.get("limit", 200))).index
     items = []
     for s in syms:
-        items.append({"symbol": s, "name": ctx["names"].get(s, s), "industry": ctx["industry"].get(s) if len(ctx["industry"]) else None,
-                      "close": float(ctx["panel"].raw["close"].loc[last, s]), "ret_20": row("ret_20")[s], "rps_20": row("rps_20")[s],
-                      "rps_60": row("rps_60")[s], "vol_ratio": row("vol_ratio")[s], "atr_pct": row("atr_pct")[s],
-                      "dist_52w_high": row("dist_52w_high")[s], "rsi14": row("rsi14")[s]})
-    return _wrap(market, date=last, total=int(m.sum()), universe=int(l2.loc[last].sum()), items=items)
+        ind_name = ind_of.get(s) if len(ind_of) else None
+        isn = ind_snap.get(ind_name) or {}
+        items.append({"symbol": s, "name": ctx["names"].get(s, s), "industry": ind_name,
+                      "close": float(ctx["panel"].raw["close"].loc[last, s]),
+                      "ret_1": scanner._f(row("ret_1")[s]),
+                      "ret_5": scanner._f(row("ret_5")[s]) if "ret_5" in F else None,
+                      "ret_20": scanner._f(row("ret_20")[s]), "rps_20": scanner._f(row("rps_20")[s]),
+                      "rps_60": scanner._f(row("rps_60")[s]), "vol_ratio": scanner._f(row("vol_ratio")[s]),
+                      "atr_pct": scanner._f(row("atr_pct")[s]), "turnover": scanner._f(turnover_s.get(s)),
+                      "bias_ma5": scanner._f(bias_ma5.get(s)), "box_gap": scanner._f(box_gap.get(s)),
+                      "ind_ret_5": isn.get("r5"), "dist_52w_high": scanner._f(row("dist_52w_high")[s]),
+                      "rsi14": scanner._f(row("rsi14")[s])})
+    ind_list = sorted(ind_snap.keys()) if ind_snap else []
+    return _wrap(market, date=last, total=int(m.sum()), universe=int(l2.loc[last].sum()), items=items, industries=ind_list)
 
 
 @app.get("/api/analysis")
@@ -699,6 +749,17 @@ def scan_get(market: str = "CN", date: str | None = None, run_id: str | None = N
         for cd in cands:
             cd["held"], cd["watched"] = cd["symbol"] in held, cd["symbol"] in wl
             _attach_plan(cd, market, acct)
+        # 为临界蓄势池补齐自选/持仓状态与条件单建议股数（按 trigger_price 与紧止损计算）
+        rpt = (acct.get("risk_per_trade") if acct else None) or settings.cfg()["portfolio"]["risk_per_trade"]
+        eq_val = acct.get("equity") if acct else None
+        max_adv = settings.cfg()["execution"].get("max_adv_pct")
+        for pb in (run.get("summary") or {}).get("pre_breakout") or []:
+            pb["held"], pb["watched"] = pb["symbol"] in held, pb["symbol"] in wl
+            if eq_val and pb.get("trigger_price") and pb.get("stop_price") and pb["trigger_price"] > pb["stop_price"]:
+                sz = execution.size_by_risk(eq_val, rpt, pb["trigger_price"], pb["stop_price"], pb.get("board"), pb.get("adv20"), max_adv)
+                pb["shares"], pb["risk_amount"] = sz["shares"], sz["risk_amount"]
+            else:
+                pb["shares"], pb["risk_amount"] = None, None
     if not run["official"] and preview:
         res = scanner.run_scan(market, scan_date=run["scan_date"], persist=False)
         return _wrap(market, run={**run, "preview_only": True}, candidates=res.get("candidates", []), preview=True)
