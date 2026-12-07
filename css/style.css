@@ -936,3 +936,28 @@ html[data-role="user"] .admin-only { display: none !important; }       /* 普通
 .kbd-tip { font-size: 11.5px; color: var(--muted); opacity: .85; }
 .live-calc { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--panel); border: 1px dashed var(--line-strong); }
 tr.sel { background: var(--accent-soft); }
+
+/* ---- 熊转牛右侧主线雷达（js/mainline.js）---- */
+.ml-hero { padding: 18px 20px; }
+.ml-chip-wrap { display: flex; flex-direction: column; gap: 6px; }
+.ml-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ml-chip { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 999px; border: var(--hair) solid var(--line-strong); background: var(--panel); color: var(--text); font-size: 12.5px; cursor: pointer; transition: background .15s, border-color .15s; }
+.ml-chip:hover { background: var(--accent-soft); border-color: var(--accent); }
+.ml-chip.ok { border-color: color-mix(in srgb, var(--green, #1fa463) 45%, transparent); }
+.ml-chip.accent { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.ml-chip.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--warn); }
+.ml-ctl { gap: 10px; align-items: center; }
+.ml-row { cursor: pointer; }
+.ml-chev { display: inline-block; width: 14px; color: var(--muted); font-size: 11px; }
+.ml-ab { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+.ml-ab i { display: inline-block; width: 42px; height: 5px; border-radius: 3px; background: var(--field); overflow: hidden; }
+.ml-ab b { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+.ml-hot { color: var(--warn); font-weight: 600; }
+.ml-cool { color: var(--green, #1fa463); }
+.ml-detail td { padding: 0 !important; background: var(--panel); border-bottom: var(--hair) solid var(--line-strong); }
+.ml-box { padding: 12px 14px; }
+.ml-box-head { gap: 8px; align-items: center; }
+.ml-note { margin: 6px 0 0; }
+.ml-st { cursor: pointer; }
+.ml-st:hover { background: var(--accent-soft); }
+.ml-ev summary { cursor: pointer; user-select: none; }

@@ -1529,6 +1529,14 @@ def flow_stocks(market: str = "CN", day: str = "", window: int = 1, key: str = "
     return _wrap(market, **sector_flow.stocks(market, day, window, key, level))
 
 
+@app.get("/api/market/mainline")
+def market_mainline(market: str = "CN", day: str | None = None, level: str = "industry"):
+    """熊转牛右侧主线雷达：基于本机 9 年实测的行业中期结构强度、低拥挤度、缩量回踩与持续强势周数，并附带各行业前 5 右侧领涨龙头。"""
+    from . import mainline
+    market = _market(market)
+    return _wrap(market, **mainline.build(market, day, level))
+
+
 @app.get("/api/market/qvix")
 def market_qvix(market: str = "CN"):
     """A 股恐慌指数（期权隐含波动率 QVIX：沪深300ETF、创业板ETF 期权）：水平、分区、历史分位、近一年走势与历史统计。"""
