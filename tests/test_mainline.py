@@ -61,10 +61,55 @@ def test_mainline_build_and_api_on_demo_env(demo_env):
     assert mainline.build("CN") is d
     json.dumps(d, allow_nan=False)
 
-    # HTTP 接口验证
+    # HTTP 接口验证（含严选模式与全部股票模式）
     cl = TestClient(main.app)
-    r = cl.get("/api/market/mainline", params={"market": "CN"})
+    r = cl.get("/api/market/mainline", params={"market": "CN", "strict": 1})
     assert r.status_code == 200
     body = r.json()
-    assert body["status"] == "ok" and len(body["sectors"]) == len(d["sectors"])
+    assert body["status"] == "ok" and body["strict"] is True and len(body["sectors"]) == len(d["sectors"])
+    r0 = cl.get("/api/market/mainline", params={"market": "CN", "strict": 0})
+    assert r0.status_code == 200 and r0.json()["strict"] is False
     assert cl.get("/api/market/mainline", params={"market": "HK"}).status_code == 400
+
+
+def test_strict_quality_filter_rejects_loss_and_bubble_and_rewards_roe():
+    import pandas as pd
+
+    assert mainline._is_junk_name("*ST某某") and mainline._is_junk_name("退市海越") and not mainline._is_junk_name("贵州茅台")
+
+    cands = pd.DataFrame({
+        "px": [100.0, 20.0, 30.0, 80.0, 50.0],
+        "raw": [100.0, 20.0, 30.0, 80.0, 50.0],
+        "amt": [5e8, 4e8, 3e8, 6e8, 2e8],
+        "amt20": [5e8, 4e8, 3e8, 6e8, 2e8],
+        "mv_est": [400.0, 120.0, 80.0, 500.0, 60.0],
+        "ret5": [0.02, 0.03, 0.05, 0.01, 0.02],
+        "ret20": [0.05, 0.08, 0.12, 0.04, 0.03],
+        "ret60": [0.18, 0.25, 0.35, 0.15, 0.10],
+        "ret_mid": [0.22, 0.30, 0.40, 0.20, 0.12],
+        "ma60": [90.0, 18.0, 25.0, 75.0, 48.0],
+        "ma120": [85.0, 17.0, 22.0, 70.0, 46.0],
+        "hh60": [102.0, 21.0, 31.0, 82.0, 52.0],
+        "ab60": [True, True, True, True, True],
+        "ab120": [True, True, True, True, True],
+        "near_hh60": [True, True, True, True, True],
+        "hh_ratio": [0.98, 0.95, 0.97, 0.98, 0.96],
+    }, index=["sh.600001", "sz.300002", "sz.300003", "sh.600004", "sz.002005"])
+
+    val_map = {
+        "sh.600001": {"pe_ttm": 15.0, "pe_static": 18.0, "pb": 3.0, "float_mv": 420.0, "roe": 0.20, "profit_chg": 0.20},   # 优质龙头
+        "sz.300002": {"pe_ttm": -12.0, "pe_static": -15.0, "pb": 4.0, "float_mv": 120.0, "roe": None, "profit_chg": None}, # 亏损股 -> 剔除
+        "sz.300003": {"pe_ttm": 260.0, "pe_static": 300.0, "pb": 12.0, "float_mv": 80.0, "roe": 0.046, "profit_chg": 0.15},# 超高估值题材 -> 剔除
+        "sh.600004": {"pe_ttm": 18.0, "pe_static": 19.0, "pb": 2.7, "float_mv": 520.0, "roe": 0.15, "profit_chg": 0.056},  # 优质大盘
+        "sz.002005": {"pe_ttm": 45.0, "pe_static": 30.0, "pb": 2.2, "float_mv": 65.0, "roe": 0.049, "profit_chg": -0.33},  # 低ROE且盈利下滑
+    }
+    names = {"sh.600001": "优质龙头", "sz.300002": "亏损股", "sz.300003": "故事泡沫", "sh.600004": "稳健大盘", "sz.002005": "微利下滑"}
+    tr_s = pd.Series([0.9] * 5, index=cands.index)
+
+    leaders, filtered = mainline._finalize_leaders(cands, val_map, tr_s, names, strict=True, local_filtered=2)
+    syms = [x["symbol"] for x in leaders]
+    assert "sz.300002" not in syms and "sz.300003" not in syms
+    assert filtered == 4                                        # 本地 2 + 财务排雷 2
+    assert syms[0] == "sh.600001"                               # 高ROE + 盈利改善 + 大龙头排第一
+    assert "核心大龙头" in leaders[0]["quality_tags"] and "盈利改善" in leaders[0]["quality_tags"]
+    assert "盈利下滑" in [x for x in leaders if x["symbol"] == "sz.002005"][0]["quality_tags"]

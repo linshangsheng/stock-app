@@ -1530,11 +1530,11 @@ def flow_stocks(market: str = "CN", day: str = "", window: int = 1, key: str = "
 
 
 @app.get("/api/market/mainline")
-def market_mainline(market: str = "CN", day: str | None = None, level: str = "industry"):
-    """熊转牛右侧主线雷达：基于本机 9 年实测的行业中期结构强度、低拥挤度、缩量回踩与持续强势周数，并附带各行业前 5 右侧领涨龙头。"""
+def market_mainline(market: str = "CN", day: str | None = None, level: str = "industry", strict: bool = True):
+    """熊转牛右侧主线雷达：基于本机 9 年实测的行业中期结构强度、低拥挤度、缩量回踩与持续强势周数，并附带排雷严选的各行业前 5 右侧领涨龙头。"""
     from . import mainline
     market = _market(market)
-    return _wrap(market, **mainline.build(market, day, level))
+    return _wrap(market, **mainline.build(market, day, level, strict=strict))
 
 
 @app.get("/api/market/qvix")
