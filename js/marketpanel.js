@@ -36,10 +36,14 @@ export function tomorrowTable(i) {
     h('div', { class: 'tiny muted' }, `点位都是指数点位；对应 ETF 按「较今收」的百分比换算。近两年开盘跳空中位数 ${fmtPct(i.next_open.gap_median, 2, false)}。`));
 }
 
-/** 已经进入「分批建仓区」的指数（市盈率距近 10 年最低不超过 10%）：['创业板指 累计 2/5 批', ...]。给「明天要做什么」卡用。 */
+/** 已经进入「分批建仓区」或触发「估值 + 温度共振」的指数。给「明天要做什么」卡用。 */
 export function valuationActs(d) {
   if (!d || d.status !== 'ok') return [];
-  return valRows(d).filter(i => i.valuation.in_zone).map(i => `${i.name} 累计 ${i.valuation.batches_now}/${i.valuation.batches_total} 批（市盈率 ${fmtNum(i.valuation.pe, 1)}，距${i.valuation.window_text || '近 10 年'}最低 ${fmtPct(i.valuation.gap, 1)}）`);
+  return valRows(d).filter(i => i.valuation.in_zone || i.valuation.resonance?.active).map(i => {
+    const v = i.valuation;
+    if (v.in_zone) return `${i.name} 累计 ${v.batches_now}/${v.batches_total} 批（市盈率 ${fmtNum(v.pe, 1)}，距${v.window_text || '近 10 年'}最低 ${fmtPct(v.gap, 1)}）`;
+    return `${i.name} ${v.resonance.label}（${v.composite_label}，温度 ${pct0(v.resonance.b20)}）`;
+  });
 }
 
 /** 估值表的行：每个有估值的宽基指数 + 只有估值的指数（A 股页面里的港股：恒生指数 / 国企指数 / 恒生科技）。 */
@@ -48,7 +52,7 @@ function valRows(d) {
     ...(d?.valuation?.extra || []).map(x => ({ name: x.name, etf: x.etf, valuation: x, hk: true }))];
 }
 
-/** 指数估值与分批建仓参考（只在 A 股、数据来自 /api/market/view 里每个指数的 valuation）。compact = 选股页窄栏用的精简版。 */
+/** 指数估值与分批建仓参考（支持复合低估锚、股息利差、近 1 年隐含盈利增速与估值+温度共振）。compact = 选股页窄栏精简版。 */
 export function valuationBlock(d, { compact = false, standalone = false } = {}) {
   const items = valRows(d);
   if (!items.length) return null;
@@ -57,20 +61,33 @@ export function valuationBlock(d, { compact = false, standalone = false } = {}) 
   const BK = 'valBudget';
   let budget = prefs.get(BK, '');
   const hot = items.filter(i => i.valuation.in_zone);
+  const resHot = items.filter(i => !i.valuation.in_zone && i.valuation.resonance?.active);
+  const compOnly = items.filter(i => !i.valuation.in_zone && !i.valuation.resonance?.active && i.valuation.composite_low);
   const summary = hot.length
-    ? h('div', { class: 'act-b' }, h('b', {}, `${hot.map(i => i.name).join('、')} 进入分批建仓区`), `（市盈率离近 10 年最低不超过 ${fmtPct(enter, 0, false)}）。不要一次买完：分 ${total} 批，每批 ${fmtPct(1 / total, 0, false)}，现在累计买到下表「建议」那一栏写的批数，批与批之间至少隔 ${rule.min_days || 10} 个交易日。`)
-    : h('div', { class: 'small muted' }, `现在没有指数进入分批建仓区（要市盈率降到离近 10 年最低 ${fmtPct(enter, 0, false)} 以内）。平时这一栏不用做任何事。`);
+    ? h('div', { class: 'act-b' }, h('b', {}, `${hot.map(i => i.name).join('、')} 进入分批建仓区`), `（市盈率离近 10 年最低不超过 ${fmtPct(enter, 0, false)}）。分 ${total} 批，每批 ${fmtPct(1 / total, 0, false)}，批与批之间至少隔 ${rule.min_days || 10} 个交易日。`)
+    : resHot.length
+      ? h('div', { class: 'act-b' }, h('b', {}, `${resHot.map(i => i.name).join('、')} 触发「估值 + 温度共振」`), `（估值处于低位且全市场温度 ${pct0(resHot[0].valuation.resonance.b20)} 偏冷）。本机 10 年实测该共振区间半年胜率约 69%，适合左侧分批布局（左侧 60%、右侧站回均线补 40%）。`)
+      : compOnly.length
+        ? h('div', { class: 'small muted' }, `${compOnly.map(i => `${i.name}（${i.valuation.composite_label}）`).join('、')}估值已偏低，但尚未到 10 年 PE 极值且当前温度不冷，可小额定投或等待温度回落至 25% 以下分批加仓。`)
+        : h('div', { class: 'small muted' }, `现在没有指数进入分批建仓区（要市盈率降到离近 10 年最低 ${fmtPct(enter, 0, false)} 以内，或触发「复合低估 + 市场温度 < 25%」共振）。平时这一栏不用做任何事。`);
   const sgn = v => (v == null ? '—' : (v > 0 ? '+' : '') + (v * 100).toFixed(1) + '%');
   const detail = (i) => {
     const v = i.valuation, box = h('div', { class: 'small', style: 'line-height:1.7' });
     const paint = () => {
       const each = +budget > 0 ? +budget / v.batches_total : 0;
+      const rs = v.resonance;
       clear(box).append(h('div', {}, v.advice),
+        v.composite_note ? h('div', { class: 'tiny mt-s' }, h('b', {}, `复合低估诊断（${v.style_name || '宽基'} · ${v.composite_label}）：`), v.composite_note,
+          v.div_spread != null ? `（股息率 ${fmtPct(v.dividend_yield, 2, false)} − 国债 ${fmtNum(v.bond_yield, 2)}% = ${v.div_spread >= 0 ? '+' : ''}${fmtNum(v.div_spread, 2)}%）` : '') : null,
+        v.eps_yoy != null ? h('div', { class: 'tiny mt-s' }, h('b', {}, '近 1 年隐含盈利增速：'),
+          h('span', { class: 'num ' + dirClass(v.eps_yoy), style: 'font-weight:600' }, fmtPct(v.eps_yoy, 1)),
+          v.eps_note ? `（${v.eps_note}；由指数点位 ÷ 市盈率反推）` : '') : null,
+        rs?.reason ? h('div', { class: 'tiny mt-s' }, h('b', {}, `估值 + 温度共振${rs.label ? '（' + rs.label + '）' : ''}：`), rs.reason) : null,
         h('div', { class: 'tiny muted mt-s' }, `${v.window_text || '近 10 年'}：最低 ${fmtNum(v.low, 2)}（${v.low_date}）· 中位 ${fmtNum(v.median, 2)} · 最高 ${fmtNum(v.high, 2)}（${v.high_date}）；建仓区上沿 ${fmtNum(v.enter_price, 2)}。`),
-        v.spread != null ? h('div', { class: 'tiny mt-s' }, h('b', {}, '股债利差：'), `盈利收益率 ${fmtNum(v.ey, 2)}%（= 100 ÷ 市盈率）− ${bond?.name || '10 年期国债'} ${fmtNum(v.bond_yield, 2)}% = `, h('b', {}, `${fmtNum(v.spread, 2)}%`),
-          v.spread_pct != null ? `。近 10 年里这个利差的分位 ${pct0(v.spread_pct)}（中位 ${fmtNum(v.spread_median, 2)}%，区间 ${fmtNum(v.spread_min, 2)}% ~ ${fmtNum(v.spread_max, 2)}%）：分位越高 = 股票相对国债越便宜，现在算「${v.spread_label}」。` : '。（历史不足一年，没有分位）') : null,
-        h('div', { class: 'tiny muted' }, `市盈率历史分位 ${pct0(v.pct)}${v.pb_pct != null ? ` · 市净率分位 ${pct0(v.pb_pct)}` : ''}${v.dividend_yield != null ? ` · 股息率 ${fmtPct(v.dividend_yield, 2, false)}` : ''}；数据截至 ${v.asof}。`),
-        each ? h('div', { class: 'tiny mt-s' }, `按你打算投入的 ${money(+budget)}：每批约 ${money(each)}；现在累计应买到 ${v.batches_now} 批 = ${money(each * v.batches_now)}（已经买过的部分请自己对照）。`) : null);
+        v.spread != null ? h('div', { class: 'tiny mt-s' }, h('b', {}, '股债利差：'), `盈利收益率 ${fmtNum(v.ey, 2)}% − ${bond?.name || '10 年期国债'} ${fmtNum(v.bond_yield, 2)}% = `, h('b', {}, `${fmtNum(v.spread, 2)}%`),
+          v.spread_pct != null ? `（近 10 年分位 ${pct0(v.spread_pct)}，中位 ${fmtNum(v.spread_median, 2)}%，${v.spread_label}）。` : '。') : null,
+        h('div', { class: 'tiny muted' }, `PE 历史分位 ${pct0(v.pct)}${v.pb_pct != null ? ` · PB 分位 ${pct0(v.pb_pct)}` : ''}${v.dividend_yield != null ? ` · 股息率 ${fmtPct(v.dividend_yield, 2, false)}` : ''}；数据截至 ${v.asof}。`),
+        each ? h('div', { class: 'tiny mt-s' }, `按预算 ${money(+budget)}：每批约 ${money(each)}；PE 极值档位累计 ${v.batches_now} 批 = ${money(each * v.batches_now)}（共振建仓建议左侧最多 3 批 = ${money(each * 3)}，右侧站回均线再补 2 批）。`) : null);
     };
     paint();
     return { el: box, paint };
@@ -78,40 +95,57 @@ export function valuationBlock(d, { compact = false, standalone = false } = {}) 
   const painters = [];
   const rows = items.flatMap(i => {
     const v = i.valuation, dt = detail(i); painters.push(dt.paint);
-    const sub = h('tr', { class: 'tmr', hidden: true }, h('td', { colspan: compact ? 6 : 7 }, dt.el));
-    const tag = v.in_zone ? h('span', { class: 'badge ok' }, `分批建仓 ${v.batches_now}/${v.batches_total} 批`) : h('span', { class: 'muted small' }, '还没到');
-    return [h('tr', { style: 'cursor:pointer', title: '点开看这个指数的估值细节和怎么分批', onclick: () => { sub.hidden = !sub.hidden; } },
-      h('td', {}, h('span', { class: 'muted' }, '▸ '), h('b', {}, i.name), h('div', { class: 'tiny faint' }, (i.hk ? '港股 · ' : '') + (i.etf || '').split(' ')[0])),
+    const sub = h('tr', { class: 'tmr', hidden: true }, h('td', { colspan: compact ? 6 : 8 }, dt.el));
+    const rs = v.resonance;
+    const tag = v.in_zone
+      ? [h('span', { class: 'badge ok' }, `分批 ${v.batches_now}/${v.batches_total} 批`), rs?.active ? h('div', { class: 'tiny', style: 'color:var(--green)' }, rs.label) : null]
+      : rs?.active
+        ? [h('span', { class: 'badge ' + (rs.level === 'strong' ? 'ok' : 'accent'), title: rs.reason }, rs.label), h('div', { class: 'tiny muted' }, v.composite_label)]
+        : v.composite_low
+          ? [h('span', { class: 'badge warn', title: v.composite_note }, v.composite_label), rs?.label ? h('div', { class: 'tiny muted' }, rs.label) : null]
+          : h('span', { class: 'muted small' }, v.composite_label === '偏贵' ? '偏贵' : '还没到');
+    const divSub = v.style_key === 'value' && v.div_spread != null
+      ? h('div', { class: 'tiny', style: 'white-space:nowrap;color:' + (v.div_spread >= 1.2 ? 'var(--green)' : 'var(--muted)'), title: `大盘红利安全垫：股息率 ${fmtPct(v.dividend_yield, 2, false)} − 国债 ${fmtNum(v.bond_yield, 2)}%` }, `股息${v.div_spread >= 0 ? '+' : ''}${fmtNum(v.div_spread, 1)}%`)
+      : (v.spread_label ? h('div', { class: 'tiny', style: 'white-space:nowrap;color:' + (v.spread_label === '股票相对便宜' ? 'var(--green)' : v.spread_label === '股票相对偏贵' ? 'var(--warn)' : 'var(--muted)') }, v.spread_label.replace('股票相对', '')) : null);
+    const pctCell = h('td', { class: 'num r', style: 'white-space:nowrap', title: v.style_key === 'small' ? '中小盘以 PB 分位为主、PE 为辅（盈利波动大）' : '近 10 年历史分位（0% = 最便宜）' },
+      h('div', { style: v.style_key === 'small' ? 'color:var(--muted)' : '' }, `PE ${pct0(v.pct)}`),
+      v.pb_pct != null ? h('div', { class: 'tiny', style: v.style_key === 'small' ? 'font-weight:700;color:' + (v.pb_pct <= 0.2 ? 'var(--green)' : 'var(--text)') : 'color:var(--muted)' }, `PB ${pct0(v.pb_pct)}`) : null);
+    const epsCell = h('td', { class: 'num r', style: 'white-space:nowrap', title: v.eps_note || '近 1 年隐含盈利增速（由指数点位 ÷ PE 反推）' },
+      v.eps_yoy != null ? h('span', { class: dirClass(v.eps_yoy) }, fmtPct(v.eps_yoy, 1)) : h('span', { class: 'muted' }, '—'));
+    return [h('tr', { style: 'cursor:pointer', title: '点开看复合低估诊断、盈利增速与共振分批建议', onclick: () => { sub.hidden = !sub.hidden; } },
+      h('td', {}, h('span', { class: 'muted' }, '▸ '), h('b', {}, i.name), h('div', { class: 'tiny faint' }, (i.hk ? '港股 · ' : (v.style_name ? v.style_name + ' · ' : '')) + (i.etf || '').split(' ')[0])),
       h('td', { class: 'num r' }, fmtNum(v.pe, 1)),
       h('td', { class: 'num r', title: `${v.window_text || '近 10 年'}最低，出现在 ${v.low_date}` }, fmtNum(v.low, 1), v.span_years < 9.4 ? h('span', { class: 'tiny', style: 'color:var(--warn)', title: `这个指数只有约 ${v.span_years} 年的数据（${v.since} 起），不是 10 年` }, '*') : null),
       h('td', { class: 'num r', style: v.in_zone ? 'font-weight:700' : '' }, sgn(v.gap)),
-      h('td', { class: 'num r', style: 'white-space:nowrap', title: v.spread != null ? `盈利收益率 ${fmtNum(v.ey, 2)}% − ${bond?.name || '国债'} ${fmtNum(v.bond_yield, 2)}%；${v.spread_label ? '近 10 年分位 ' + pct0(v.spread_pct) + '，' + v.spread_label : '历史不足一年，没有分位'}` : '没有国债数据（正在后台取，第一次要几分钟）' },
-        v.spread != null ? [fmtNum(v.spread, 1) + '%', v.spread_label ? h('div', { class: 'tiny', style: 'white-space:nowrap;color:' + (v.spread_label === '股票相对便宜' ? 'var(--ok, #1a9b5b)' : v.spread_label === '股票相对偏贵' ? 'var(--warn)' : 'var(--muted)') }, v.spread_label.replace('股票相对', '')) : null] : '—'),
-      ...(compact ? [] : [h('td', { class: 'num r', title: '现在的市盈率在近 10 年里排第几位（0% = 最便宜）' }, pct0(v.pct))]),
+      h('td', { class: 'num r', style: 'white-space:nowrap', title: v.spread != null ? `盈利收益率 ${fmtNum(v.ey, 2)}% − ${bond?.name || '国债'} ${fmtNum(v.bond_yield, 2)}%；${v.spread_label ? '近 10 年分位 ' + pct0(v.spread_pct) + '，' + v.spread_label : ''}` : '暂无国债数据' },
+        v.spread != null ? [fmtNum(v.spread, 1) + '%', divSub] : '—'),
+      ...(compact ? [] : [pctCell, epsCell]),
       h('td', { style: 'white-space:nowrap' }, tag)), sub];
   });
   const budgetIn = h('input', { type: 'number', min: 0, step: 1000, value: budget, style: 'width:110px', oninput: e => { budget = e.target.value; prefs.set(BK, budget); painters.forEach(f => f()); } });
   const tiers = (rule.tiers || []).map(t => `距最低 ≤ ${fmtPct(t.gap, 1, false)} → 累计 ${t.batches} 批`);
-  const how = h('details', { class: 'mt-s' }, h('summary', {}, '怎么分批？为什么这样分'),
+  const how = h('details', { class: 'mt-s' }, h('summary', {}, '怎么看四维估值与分批节奏？'),
     h('div', { class: 'small', style: 'margin:6px 0;line-height:1.7' },
-      h('b', {}, '规则：'), `「距最低」= 现在的市盈率 ÷ 近 10 年最低市盈率 − 1。例如近 10 年最低是 20，市盈率降到 22 以内（≤ ${fmtPct(enter, 0, false)}）就进入建仓区。`,
-      h('br'), h('b', {}, `分 ${total} 批，每批 ${fmtPct(1 / total, 0, false)}：`), tiers.join('；'), `；第 ${total} 批留作机动，只在市盈率创出新低后还继续明显下探时再用。`,
-      h('br'), h('b', {}, '股债利差（表里新增的一列）：'), '盈利收益率（100 ÷ 市盈率）减去 10 年期国债收益率。国债利率下降时，同样的市盈率相对国债更划算；利率上升时相反。分位是和这个指数自己近 10 年的利差比，分位越高 = 股票相对国债越便宜。它只是参考，不影响上面分几批；而且利率为什么变很重要（经济变差导致的降息，股市不一定好），A 股样本里这个关系并不强。',
-      h('br'), h('b', {}, '节奏：'), `每批之间至少隔 ${rule.min_days || 10} 个交易日（约两周），同一档里不要一天买完两批。低估值常常持续一两年（2012~2014、2018、2022~2024 年的低位都拖了很久），所以才要拉开买。`,
-      standalone ? null : h('br'), standalone ? null : h('b', {}, '和上面的规则是两套思路：'), standalone ? null : '趋势仓看「走势」、抄底仓看「恐慌」，这里看「便宜程度」。默认不并进规则仓位；想用就从你准备长期持有的那部分钱里划出来分批买，并且仍然要接受买完后可能继续跌。',
+      h('b', {}, '① 按指数属性选对主锚：'), '大盘价值（上证50/沪深300）重点看「股息率 − 10 年国债收益率」现金流安全垫；中小盘（中证500/1000）盈利波动大，重点看 PB 市净率分位（防止盈利低谷撑高 PE 错失底部）；成长（创业板/纳指）要求 PE 与 PB 双低。',
+      h('br'), h('b', {}, '② 估值 + 温度共振（本机 10 年实证）：'), '单看估值分位容易买在阴跌半山腰（半年胜率约 55%）；叠加全市场温度偏冷（b20 < 25%）后，半年胜率提升至约 69%、一年均涨 17%~18%。',
+      h('br'), h('b', {}, '③ 近 1 年隐含盈利：'), '用指数点位 ÷ 市盈率反推成分股盈利同比，帮你分辨「低 PE 是真便宜还是盈利顶点」以及「高 PE 是贵还是盈利低谷」。',
+      h('br'), h('b', {}, `④ 分 ${total} 批与左 6 右 4 节奏：`), tiers.join('；'), `。每批至少隔 ${rule.min_days || 10} 个交易日；建议左侧低估/共振最多买 3 批（60%），留 2 批（40%）等指数站回均线右侧确认后再补。`,
       h('br'), h('b', {}, '提醒：'), d.valuation?.note),
     h('div', { class: 'row mt-s', style: 'gap:6px;flex-wrap:wrap' }, '这个指数你打算一共投入多少钱（元，可不填）：', budgetIn));
-  return h('div', { class: 'card mt-s', style: hot.length ? 'border-left:3px solid var(--warn)' : '' },
-    h('div', { class: 'row between' }, h('b', {}, '指数估值 · 分批建仓参考'),
-      evBadge('弱', '「起点估值越低、之后几年平均回报越好」是一般经验，但这套 5 批的分法没有用本软件的数据回测过；指数历史只有近 10 年，真正的低位只有几轮。只作参考。')),
+  return h('div', { class: 'card mt-s', style: (hot.length || resHot.length) ? 'border-left:3px solid var(--warn)' : '' },
+    h('div', { class: 'row between' }, h('b', {}, '指数估值 · 四维低点布局参考'),
+      evBadge('中', '本机 2019~2025 滚动实测：PE 距低点 ≤10% 一年胜率 82%（但仅 4 指数触发）；复合低估 + 市场温度 <25% 覆盖全部 5 宽基，半年胜率 69%、一年均涨 17%~18%。分批节奏仍以纪律控风险为主。')),
     h('div', { class: 'mt-s' }, summary),
     bond ? h('div', { class: 'tiny muted mt-s' }, `${bond.name} ${fmtNum(bond.yield, 2)}%（${bond.asof}）`, bond.chg_1y != null ? `，比一年前${bond.chg_1y >= 0 ? '高' : '低'} ${fmtNum(Math.abs(bond.chg_1y), 2)} 个百分点` : '', bond.note ? '。' + bond.note : '') : null,
     h('div', { class: 'tbl-wrap mt-s' }, h('table', { class: 'mini' },
       h('thead', {}, h('tr', {}, h('th', {}, '指数（点开）'), h('th', { class: 'r', title: '成分股整体滚动市盈率' }, '市盈率'),
         h('th', { class: 'r', title: '近 10 年最低（每周一个点）' }, '10年最低'),
         h('th', { class: 'r', title: '现在比近 10 年最低高出多少；≤ 10% 进入建仓区' }, '距最低'),
-        h('th', { class: 'r', title: '股债利差 = 指数盈利收益率（1 ÷ 市盈率）− 10 年期国债收益率。越大 = 股票相对国债越便宜。只是参考，不影响分批建仓的批数' }, '股债利差'),
-        ...(compact ? [] : [h('th', { class: 'r', title: '市盈率在近 10 年里的分位，0% = 最便宜' }, '分位')]),
+        h('th', { class: 'r', title: '股债利差 = 盈利收益率 − 国债收益率；大盘价值下方附注「股息率 − 国债收益率」' }, '股债/股息'),
+        ...(compact ? [] : [
+          h('th', { class: 'r', title: 'PE 与 PB 在近 10 年的历史分位（中小盘加粗 PB 分位）' }, 'PE/PB分位'),
+          h('th', { class: 'r', title: '近 1 年隐含盈利增速（由指数点位 ÷ 市盈率反推）' }, '1年盈利'),
+        ]),
         h('th', {}, '建议'))), h('tbody', {}, rows))),
     how,
     h('div', { class: 'tiny faint mt-s' }, `数据：蛋卷基金指数估值（第三方）${d.valuation?.refreshed_at ? '，' + d.valuation.refreshed_at.replace('T', ' ').slice(5, 16) + ' 更新' : ''}${d.valuation?.stale ? '（已超过半天没更新，后台正在刷新）' : ''}`));

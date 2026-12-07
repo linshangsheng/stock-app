@@ -300,3 +300,54 @@ def test_missing_index_in_store_counts_as_stale_so_new_indices_get_fetched(demo_
         monkeypatch.setattr(valuation, "_http", fake_http(all_rows(), all_cur()))
         valuation.refresh(c)
         assert "sh.000016" in valuation.view_items(c)["items"] and valuation.view_items(c)["stale"] is False
+
+
+def test_composite_valuation_by_index_style():
+    rows = weekly(low=20.0)
+    bond = [[d, 1.55] for d, _ in rows] + [["2026-11-06", 1.55]]
+    # 1) 大盘价值：股息率 3.2% − 国债 1.55% = +1.65%，且 PB 不高 -> 股息优势（复合低估）
+    r_val = valuation.analyze_one("sh.000300", "沪深300", rows,
+                                  {"pe": 30.0, "pb": 1.3, "pe_pct": 0.5, "pb_pct": 0.25, "yield": 0.032, "date": "2026-11-06"}, bond=bond)
+    assert r_val["style_key"] == "value" and r_val["div_spread"] == pytest.approx(1.65, abs=1e-2)
+    assert r_val["composite_low"] is True and "股息" in r_val["composite_label"]
+
+    # 2) 中小盘：PE 分位偏高但 PB 分位极低（8%）-> PB极低（盈利低谷）
+    r_sm = valuation.analyze_one("sh.000852", "中证1000", rows,
+                                 {"pe": 30.0, "pb": 1.8, "pe_pct": 0.5, "pb_pct": 0.08, "yield": 0.013, "date": "2026-11-06"}, bond=bond)
+    assert r_sm["style_key"] == "small" and r_sm["composite_low"] is True and "PB极低" in r_sm["composite_label"]
+
+    # 3) 成长：PE 低但 PB 高 -> 警告“单PE低（防盈利顶）”，不误判为复合低估
+    r_gr_trap = valuation.analyze_one("sz.399006", "创业板指", rows,
+                                      {"pe": 23.0, "pb": 6.0, "pe_pct": 0.1, "pb_pct": 0.65, "yield": 0.01, "date": "2026-11-06"}, bond=bond)
+    assert r_gr_trap["style_key"] == "growth" and r_gr_trap["composite_low"] is False and "防盈利顶" in r_gr_trap["composite_label"]
+    # 成长 PE+PB 双低 -> 复合低估
+    r_gr_ok = valuation.analyze_one("sz.399006", "创业板指", rows,
+                                    {"pe": 23.0, "pb": 3.5, "pe_pct": 0.1, "pb_pct": 0.12, "yield": 0.01, "date": "2026-11-06"}, bond=bond)
+    assert r_gr_ok["composite_low"] is True and "PE+PB双低" in r_gr_ok["composite_label"]
+
+
+def test_implied_eps_yoy_and_temperature_resonance(demo_env):
+    rows = weekly(low=20.0, end="2026-11-05")
+    with db.market_db("CN") as c:
+        c.execute("DELETE FROM index_bar WHERE symbol='sz.399006'")
+        # 1 年前收盘 2000 / PE 30 -> 隐含 EPS 66.67；当前收盘 2300 / PE 23 -> 隐含 EPS 100.0（+50%）
+        c.execute("INSERT INTO index_bar(symbol,date,open,high,low,close) VALUES('sz.399006','2025-11-06',2000,2000,2000,2000)")
+        c.execute("INSERT INTO index_bar(symbol,date,open,high,low,close) VALUES('sz.399006','2026-11-06',2300,2300,2300,2300)")
+        rows_adj = [[d, 30.0 if d.startswith("2025-11") else v] for d, v in rows]
+        item = valuation.analyze_one("sz.399006", "创业板指", rows_adj,
+                                     {"pe": 23.0, "pb": 3.5, "pe_pct": 0.1, "pb_pct": 0.12, "yield": 0.01, "date": "2026-11-06"})
+        # 温度 0.18 (< 0.25) + 复合低估 -> 共振激活
+        valuation._attach_eps_and_resonance(c, "sz.399006", item, rows_adj, b20=0.18)
+        assert item["eps_yoy"] == pytest.approx(0.50, abs=0.05) and "盈利高增" in (item["eps_note"] or "")
+        assert item["resonance"]["active"] is True
+
+        # 温度 0.55 (>= 0.25) + 复合低估 -> 低估待冷（不激活共振）
+        valuation._attach_eps_and_resonance(c, "sz.399006", item, rows_adj, b20=0.55)
+        assert item["resonance"]["active"] is False and item["resonance"]["label"] == "低估待冷"
+
+        # 估值中性（PE 50%, PB 50%）即使温度很冷也不激活共振
+        mid = valuation.analyze_one("sh.000905", "中证500", rows_adj,
+                                    {"pe": 30.0, "pb": 2.0, "pe_pct": 0.5, "pb_pct": 0.5, "yield": 0.015, "date": "2026-11-06"})
+        valuation._attach_eps_and_resonance(c, "sh.000905", mid, rows_adj, b20=0.18)
+        assert mid["composite_low"] is False and mid["resonance"]["active"] is False
+
